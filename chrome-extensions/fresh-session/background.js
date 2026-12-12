@@ -42,6 +42,13 @@ const HOLD_QUICK_CLEAR_MS = 8000;
 const RESTART_REQUEST_COOLDOWN_MS = 90000;
 /** Debounce wipe-escape so hold watch + fill don't double-wipe. */
 const HOLD_WIPE_COOLDOWN_MS = 8000;
+/**
+ * Periodic full Chrome quit+reopen (via companion) so fingerprint/session isn't sticky.
+ * ~25 successful fills ≈ 12–20 min at 2/min when hold is rare.
+ */
+const FRESH_CHROME_EVERY_N_RUNS = 25;
+/** Floor between periodic fresh-Chrome restarts (avoids restart thrash). */
+const FRESH_CHROME_MIN_INTERVAL_MS = 12 * 60 * 1000;
 let lastHoldWipeAt = 0;
 
 let tickRunning = false;
@@ -270,6 +277,84 @@ async function noteHoldDeadEnd(detail, { tabId, formUrl, origin } = {}) {
 
 function resetHoldDeadEndStrikes() {
   holdDeadEndStrikes = 0;
+}
+
+/**
+ * Hard wipe change.org cookies/storage + land on petition before a fill cycle.
+ * Primary hold prevention — cleaner than waiting for PRESS & HOLD.
+ */
+async function prepChangeOrgCycle(tabId, origin, formUrl) {
+  const targetUrl =
+    normalizeFormUrl(formUrl) ||
+    normalizeFormUrl(NORWALK_PETITION_HOME) ||
+    "https://www.change.org";
+  const wipeOriginUrl = origin || "https://www.change.org";
+  let wipe = null;
+  try {
+    wipe = await wipeOrigin(wipeOriginUrl, { tabId: tabId || undefined });
+  } catch {
+    try {
+      wipe = await wipeOriginFast(wipeOriginUrl);
+    } catch (err) {
+      wipe = { ok: false, error: String(err?.message || err) };
+    }
+  }
+  if (tabId != null) {
+    try {
+      await navigateHomeClean(tabId, targetUrl);
+      await sleep(600);
+    } catch {
+      try {
+        await chrome.tabs.update(tabId, { url: targetUrl });
+        await waitForTabComplete(tabId, 25000);
+        await sleep(600);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  await chrome.storage.session.set({
+    lastWipeAt: Date.now(),
+    lastWipe: wipe
+      ? {
+          verified: !!wipe.verified,
+          hard: !!wipe.hard,
+          fast: !!wipe.fast,
+          cookiesRemoved: wipe.cookiesRemoved || 0,
+          via: wipe.via || "prep-cycle",
+          error: wipe.error || null
+        }
+      : null,
+    lastRunError: `Pre-cycle wipe (${wipe?.via || "done"}) — starting fill`
+  });
+  return { ok: true, wipe, formUrl: targetUrl };
+}
+
+/**
+ * Every N successful runs, ask companion to quit+relaunch Chrome (fresh fingerprint).
+ * Keeps wipe-first hold escape; this is the sticky-session breaker.
+ */
+async function maybePeriodicFreshChrome(runCount) {
+  const n = Number(runCount) || 0;
+  if (n <= 0 || n % FRESH_CHROME_EVERY_N_RUNS !== 0) {
+    return { ok: false, skipped: true, reason: "not-due" };
+  }
+  const { lastFreshChromeAt = 0 } = await chrome.storage.session.get({
+    lastFreshChromeAt: 0
+  });
+  const now = Date.now();
+  if (now - Number(lastFreshChromeAt || 0) < FRESH_CHROME_MIN_INTERVAL_MS) {
+    return { ok: false, skipped: true, reason: "min-interval" };
+  }
+  await chrome.storage.session.set({
+    lastFreshChromeAt: now,
+    lastRunAt: now,
+    lastRunOk: true,
+    lastRunError: `Periodic fresh Chrome after ${n} runs — companion relaunch`
+  });
+  // force bypasses short cooldown; min-interval already guards thrash
+  const res = await requestBrowserRestart("periodic-fresh-session", { force: true });
+  return { ...res, periodic: true, runCount: n };
 }
 
 /** Prefer the live Norwalk petition tab for auto-run after reload/startup. */
@@ -3561,12 +3646,11 @@ async function fillSubmitResetTab(
 
     await recoverPageIfNeeded(tab.id, formUrl);
 
-    // Pre-cycle wipe — Change.org hold/PX cookies rarely appear on a clean session.
+    // Pre-cycle hard wipe every time on change.org (not only when hold appears).
+    let prepWipe = null;
     if (!isExcluded(host, exclude) && /change\.org/i.test(String(host || origin || ""))) {
       try {
-        await wipeOriginFast(origin);
-        await navigateHomeClean(tab.id, formUrl || NORWALK_PETITION_HOME);
-        await sleep(500);
+        prepWipe = await prepChangeOrgCycle(tab.id, origin, formUrl || NORWALK_PETITION_HOME);
       } catch {
         /* continue — fill may still work */
       }
@@ -4077,6 +4161,15 @@ async function runScheduledTick() {
         botHoldStrikes = Math.max(0, botHoldStrikes - 1);
         resetHoldDeadEndStrikes();
         const count = await getRunCount();
+        // Periodic fresh Chrome fingerprint (companion quit+reopen) — before soft pause
+        try {
+          const fresh = await maybePeriodicFreshChrome(count);
+          if (fresh?.ok || fresh?.periodic) {
+            break;
+          }
+        } catch {
+          /* companion may be down — keep cycling with wipe-first */
+        }
         if (count > 0 && count % SOFT_HOLD_EVERY === 0) {
           const softMs = randBetween(SOFT_HOLD_MS_MIN, SOFT_HOLD_MS_MAX);
           await startBotHold(`Soft hold after ${count} fills`, softMs);

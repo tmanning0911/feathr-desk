@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.33",
-  "description": "Chrome: CT fills; Press & Hold → wipe+reload immediately (no 45s CDP thrash); companion restart last resort.",
+  "version": "1.9.34",
+  "description": "Chrome: pre-cycle change.org wipe; Press & Hold wipe-first; periodic fresh Chrome every 25 runs via companion.",
   "permissions": [
     "storage",
     "tabs",
