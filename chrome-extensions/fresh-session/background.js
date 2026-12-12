@@ -26,10 +26,20 @@ const SOFT_HOLD_MS_MAX = 40000;
 const HOLD_WATCH_MS = 3500;
 /** Local companion (LaunchAgent) — quit+relaunch Chrome when auto-run stops/sticks. */
 const RESTART_HOOK_BASE = "http://127.0.0.1:8766";
-/** Consecutive Press & Hold dead-ends before forcing a browser restart. */
-const HOLD_DEAD_END_RESTART_AFTER = 8;
+/**
+ * Press & Hold is session/cookie-tied on Change.org. Completing it is slow and flaky;
+ * wipe+reload usually avoids the widget. Only restart Chrome after many failed wipes.
+ */
+const HOLD_DEAD_END_RESTART_AFTER = 24;
+/** Max trusted-hold rounds before we wipe cookies and skip (prefer avoid over clear). */
+const HOLD_CLEAR_ROUNDS_BEFORE_WIPE = 1;
+/** Short hold attempt only — then wipe. Full 90s presses caused thrash. */
+const HOLD_QUICK_CLEAR_MS = 18000;
 /** Debounce duplicate restart POSTs from the service worker. */
 const RESTART_REQUEST_COOLDOWN_MS = 90000;
+/** Debounce wipe-escape so hold watch + fill don't double-wipe. */
+const HOLD_WIPE_COOLDOWN_MS = 8000;
+let lastHoldWipeAt = 0;
 
 let tickRunning = false;
 let gatewayStrikes = 0;
@@ -147,21 +157,112 @@ async function requestBrowserRestart(reason, { force = false } = {}) {
   }
 }
 
-async function noteHoldDeadEnd(detail) {
+/**
+ * Durable Press & Hold bypass: wipe Change.org cookies/storage and reload the form.
+ * Proven path — fresh session usually never shows the hold widget.
+ */
+async function escapeHoldWithWipe(tabId, formUrl, origin, reason) {
+  const now = Date.now();
+  const cool = now - lastHoldWipeAt < HOLD_WIPE_COOLDOWN_MS;
+  const why = String(reason || "hold-wipe");
+  const targetUrl =
+    normalizeFormUrl(formUrl) ||
+    normalizeFormUrl(NORWALK_PETITION_HOME) ||
+    "https://www.change.org";
+  const wipeOriginUrl = origin || "https://www.change.org";
+
+  await chrome.storage.session.set({
+    lastRunAt: now,
+    lastRunOk: false,
+    lastRunError: cool
+      ? `Press & Hold — wipe cooldown (${why})`
+      : `Press & Hold — wiping site storage + reload (${why})`
+  });
+
+  let wipe = null;
+  if (!cool) {
+    lastHoldWipeAt = now;
+    try {
+      wipe = await wipeOrigin(wipeOriginUrl, { tabId: tabId || undefined });
+    } catch (err) {
+      try {
+        wipe = await wipeOriginFast(wipeOriginUrl);
+      } catch (err2) {
+        wipe = { ok: false, error: String(err2?.message || err2 || err) };
+      }
+    }
+  }
+
+  if (tabId != null) {
+    try {
+      await chrome.tabs.update(tabId, { url: targetUrl });
+      await waitForTabComplete(tabId, 25000);
+      await sleep(900);
+    } catch {
+      /* tab may be gone */
+    }
+  }
+
+  await chrome.storage.session.set({
+    lastRunAt: Date.now(),
+    lastRunOk: false,
+    lastHoldWipeAt: lastHoldWipeAt,
+    lastWipe: wipe
+      ? {
+          verified: !!wipe.verified,
+          hard: !!wipe.hard,
+          cookiesRemoved: wipe.cookiesRemoved || 0,
+          via: wipe.via || null,
+          error: wipe.error || null
+        }
+      : { cooled: true },
+    lastRunError: `Press & Hold escaped via wipe+reload (${why}) — next cycle starts clean`
+  });
+
+  return {
+    ok: true,
+    escaped: true,
+    wiped: !cool,
+    cooled: cool,
+    wipe,
+    formUrl: targetUrl,
+    reason: why
+  };
+}
+
+/**
+ * After wipe escapes fail repeatedly, optionally restart Chrome.
+ * Prefer wipe+retry; restart is last resort to avoid thrash.
+ */
+async function noteHoldDeadEnd(detail, { tabId, formUrl, origin } = {}) {
+  // Always try wipe+reload first — do not sit on the hold widget.
+  let escaped = null;
+  try {
+    escaped = await escapeHoldWithWipe(
+      tabId,
+      formUrl,
+      origin,
+      detail || "hold-dead-end"
+    );
+  } catch {
+    /* continue to strike count */
+  }
+
   holdDeadEndStrikes += 1;
   await chrome.storage.session.set({
     lastRunAt: Date.now(),
     lastRunOk: false,
     lastRunError:
       detail ||
-      `Press & Hold dead end (${holdDeadEndStrikes}/${HOLD_DEAD_END_RESTART_AFTER})`
+      `Press & Hold wipe-escape (${holdDeadEndStrikes}/${HOLD_DEAD_END_RESTART_AFTER})`
   });
+
   if (holdDeadEndStrikes >= HOLD_DEAD_END_RESTART_AFTER) {
     holdDeadEndStrikes = 0;
     await requestBrowserRestart("hold-dead-end");
-    return true;
+    return { restarted: true, escaped };
   }
-  return false;
+  return { restarted: false, escaped };
 }
 
 function resetHoldDeadEndStrikes() {
@@ -1232,6 +1333,38 @@ async function tabAlive(tabId) {
   }
 }
 
+/**
+ * Prefer re-pinning the Norwalk petition over quitting Chrome.
+ * Full browser restart only if we cannot recover a live petition tab.
+ */
+async function recoverAutoRunAfterMissingTab(reason) {
+  await chrome.storage.session.set({
+    lastRunAt: Date.now(),
+    lastRunOk: false,
+    lastRunError: `${reason} — re-pinning petition (no Chrome restart yet)`
+  });
+  let recovered = await ensurePetitionAutoRun();
+  if (recovered?.ok) return { ok: true, via: "ensure", recovered };
+
+  // Open a fresh petition tab, then pin auto-run onto it.
+  try {
+    const tab = await chrome.tabs.create({ url: NORWALK_PETITION_HOME, active: true });
+    await sleep(800);
+    recovered = await ensurePetitionAutoRun();
+    if (recovered?.ok) return { ok: true, via: "create+ensure", tabId: tab?.id, recovered };
+  } catch {
+    /* fall through */
+  }
+
+  await chrome.storage.session.set({
+    lastRunAt: Date.now(),
+    lastRunOk: false,
+    lastRunError: `${reason} — petition recover failed; requesting Chrome restart`
+  });
+  await requestBrowserRestart(reason);
+  return { ok: false, via: "restart", reason };
+}
+
 /** Drop pinned auto-run tab if it was closed so we stop hammering a dead id. */
 async function clearStaleAutoRunTab(deadTabId) {
   try {
@@ -1241,15 +1374,11 @@ async function clearStaleAutoRunTab(deadTabId) {
     const alive = await tabAlive(settings.autoRunTabId);
     if (alive) return;
     const wasRunning = !!settings.autoRun;
+    const deadId = settings.autoRunTabId;
     await chrome.storage.sync.set({ autoRunTabId: null, autoRun: false });
-    await chrome.storage.session.set({
-      lastRunAt: Date.now(),
-      lastRunOk: false,
-      lastRunError: `Tab closed (id ${settings.autoRunTabId}) — auto-run off. Restarting Chrome for a clean session…`
-    });
     await syncAutoRun({ ...settings, autoRun: false, autoRunTabId: null });
     if (wasRunning) {
-      await requestBrowserRestart(`tab-closed-${settings.autoRunTabId}`);
+      await recoverAutoRunAfterMissingTab(`tab-closed-${deadId}`);
     }
   } catch {
     /* ignore */
@@ -2009,7 +2138,7 @@ async function ensureNoHoldChallenge(tabId, host) {
 
   if (!needsClear) {
     try {
-      const loc = await locateHoldForCdp(tabId, 90000);
+      const loc = await locateHoldForCdp(tabId, HOLD_QUICK_CLEAR_MS);
       if (loc?.found) needsClear = true;
     } catch {
       /* ignore */
@@ -2023,17 +2152,34 @@ async function ensureNoHoldChallenge(tabId, host) {
     await chrome.storage.session.set({
       lastRunAt: Date.now(),
       lastRunOk: false,
-      lastRunError: "Press & Hold hit — clearing while auto-run continues…"
+      lastRunError: "Press & Hold hit — quick clear, else wipe+reload…"
     });
-    const result = await clearBotOnTab(tabId, host, { holdMs: 90000 });
-    await chrome.storage.session.set({
-      lastRunAt: Date.now(),
-      lastRunOk: !!result.cleared,
-      lastRunError: result.cleared
-        ? `Press & Hold cleared (${result.via}) — auto-run continuing`
-        : `Press & Hold still up — will retry on next watch`
-    });
-    return result;
+    const result = await clearBotOnTab(tabId, host, { holdMs: HOLD_QUICK_CLEAR_MS });
+    if (result.cleared) {
+      resetHoldDeadEndStrikes();
+      await chrome.storage.session.set({
+        lastRunAt: Date.now(),
+        lastRunOk: true,
+        lastRunError: `Press & Hold cleared (${result.via}) — auto-run continuing`
+      });
+      return result;
+    }
+    // Durable path: wipe site storage so the widget almost never sticks
+    const settings = await getSettings();
+    const escaped = await escapeHoldWithWipe(
+      tabId,
+      settings.formUrl || NORWALK_PETITION_HOME,
+      host ? `https://${host}` : "https://www.change.org",
+      "hold-watch-wipe"
+    );
+    return {
+      ok: false,
+      cleared: false,
+      holdWiped: true,
+      via: "wipe+reload",
+      escaped,
+      stillChallenged: false
+    };
   } finally {
     holdClearRunning = false;
   }
@@ -2548,10 +2694,14 @@ async function awaitHoldClearIdle() {
 }
 
 /**
- * Hold the Press & Hold button until the challenge is gone.
- * Does NOT navigate, wipe, or hard-refresh.
+ * Try a short Press & Hold clear; if still up, wipe cookies + reload (durable bypass).
+ * Completing long holds is flaky and triggers restart thrash — prefer escape.
  */
-async function waitHoldClearThenReady(tabId, host, { maxRounds = 3 } = {}) {
+async function waitHoldClearThenReady(
+  tabId,
+  host,
+  { maxRounds = HOLD_CLEAR_ROUNDS_BEFORE_WIPE, formUrl = null, origin = null, wipeIfStuck = true } = {}
+) {
   if (!tabId) return { ok: true, skipped: true };
 
   for (let round = 0; round < maxRounds; round++) {
@@ -2585,7 +2735,7 @@ async function waitHoldClearThenReady(tabId, host, { maxRounds = 3 } = {}) {
     await chrome.storage.session.set({
       lastRunAt: Date.now(),
       lastRunOk: false,
-      lastRunError: `Press & Hold — holding until clear (round ${round + 1}/${maxRounds}), then submit…`
+      lastRunError: `Press & Hold — quick clear ${round + 1}/${maxRounds} (${HOLD_QUICK_CLEAR_MS / 1000}s), else wipe…`
     });
 
     if (!(await tabAlive(tabId))) {
@@ -2594,12 +2744,12 @@ async function waitHoldClearThenReady(tabId, host, { maxRounds = 3 } = {}) {
 
     let result;
     try {
-      result = await clearBotOnTab(tabId, host, { holdMs: 90000 });
+      result = await clearBotOnTab(tabId, host, { holdMs: HOLD_QUICK_CLEAR_MS });
     } catch (err) {
       if (isNoTabError(err)) return { ok: false, reason: "no-tab" };
       throw err;
     }
-    await sleep(2000);
+    await sleep(1200);
 
     const after = await inspectPageHealth(tabId);
     if (!after.holdBtn && (after.ok || result.cleared)) {
@@ -2611,6 +2761,23 @@ async function waitHoldClearThenReady(tabId, host, { maxRounds = 3 } = {}) {
       });
       return { ok: true, cleared: true, via: result.via, health: after };
     }
+  }
+
+  if (wipeIfStuck) {
+    const escaped = await escapeHoldWithWipe(
+      tabId,
+      formUrl,
+      origin || (host ? `https://${host}` : "https://www.change.org"),
+      "hold-uncleared-wipe"
+    );
+    holdDeadEndStrikes += 1;
+    return {
+      ok: false,
+      reason: "hold-wiped",
+      escaped: true,
+      wipe: escaped,
+      strikes: holdDeadEndStrikes
+    };
   }
 
   return { ok: false, reason: "hold-uncleared" };
@@ -2633,9 +2800,27 @@ async function recoverPageIfNeeded(tabId, formUrl) {
     } catch {
       /* ignore */
     }
-    const cleared = await waitHoldClearThenReady(tabId, host, { maxRounds: 2 });
+    let formUrl = null;
+    let origin = null;
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      formUrl = normalizeFormUrl(tab?.url) || NORWALK_PETITION_HOME;
+      origin = originFromUrl(tab?.url) || "https://www.change.org";
+    } catch {
+      formUrl = NORWALK_PETITION_HOME;
+      origin = "https://www.change.org";
+    }
+    const cleared = await waitHoldClearThenReady(tabId, host, {
+      maxRounds: HOLD_CLEAR_ROUNDS_BEFORE_WIPE,
+      formUrl,
+      origin,
+      wipeIfStuck: true
+    });
     if (cleared.ok) {
       return { recovered: true, reason: "bot-cleared", via: cleared.via };
+    }
+    if (cleared.reason === "hold-wiped") {
+      return { recovered: true, reason: "hold-wiped", via: "wipe+reload" };
     }
     return { recovered: false, reason: "hold-pending" };
   }
@@ -3365,6 +3550,17 @@ async function fillSubmitResetTab(
 
     await recoverPageIfNeeded(tab.id, formUrl);
 
+    // Pre-cycle wipe — Change.org hold/PX cookies rarely appear on a clean session.
+    if (!isExcluded(host, exclude) && /change\.org/i.test(String(host || origin || ""))) {
+      try {
+        await wipeOriginFast(origin);
+        await navigateHomeClean(tab.id, formUrl || NORWALK_PETITION_HOME);
+        await sleep(500);
+      } catch {
+        /* continue — fill may still work */
+      }
+    }
+
     // 1) Spoof geo + fill location
     const runCountBefore = await getRunCount();
     const identity = forcedIdentity || (await generateIdentity(runCountBefore));
@@ -3436,24 +3632,43 @@ async function fillSubmitResetTab(
       }
     }
 
-    // 2) Hold until challenge is clear — then submit (never wipe/refresh mid-hold)
-    const preHold = await waitHoldClearThenReady(tab.id, host, { maxRounds: 2 });
-    if (!preHold.ok && preHold.reason === "hold-uncleared") {
-      const restarted = await noteHoldDeadEnd(
-        "Press & Hold still up — NOT wiping. Will retry hold → submit."
-      );
+    // 2) Quick hold clear, else wipe+reload (durable — avoid sitting on the widget)
+    const preHold = await waitHoldClearThenReady(tab.id, host, {
+      maxRounds: HOLD_CLEAR_ROUNDS_BEFORE_WIPE,
+      formUrl,
+      origin,
+      wipeIfStuck: true
+    });
+    if (!preHold.ok && (preHold.reason === "hold-uncleared" || preHold.reason === "hold-wiped")) {
+      // waitHoldClearThenReady already wiped when reason=hold-wiped; only count strikes / rare restart
+      let dead = { restarted: false, escaped: preHold.wipe || null };
+      if (preHold.reason === "hold-wiped") {
+        if (holdDeadEndStrikes >= HOLD_DEAD_END_RESTART_AFTER) {
+          holdDeadEndStrikes = 0;
+          await requestBrowserRestart("hold-dead-end");
+          dead = { restarted: true, escaped: preHold.wipe || null };
+        }
+      } else {
+        dead = await noteHoldDeadEnd("Press & Hold still up — wipe+reload escape", {
+          tabId: tab.id,
+          formUrl,
+          origin
+        });
+      }
       return {
         ok: false,
-        error: restarted
+        error: dead?.restarted
           ? "Press & Hold dead end — requesting Chrome restart"
-          : "Press & Hold still up — held but not cleared; not wiping site",
+          : "Press & Hold escaped via wipe+reload — retrying next cycle",
         holdBlocked: true,
-        restartRequested: !!restarted,
+        holdWiped: true,
+        restartRequested: !!dead?.restarted,
         identity,
         fill: fillResult,
         guestContinue,
         verify: verifyResult,
-        host
+        host,
+        wipeEscape: dead?.escaped || preHold.wipe || null
       };
     }
 
@@ -3771,9 +3986,14 @@ async function runScheduledTick() {
         break;
       }
 
-      // Hold → clear → submit (owned by fillSubmitResetTab)
+      // Hold → quick clear or wipe (owned by fillSubmitResetTab); light pre-check
       try {
-        await waitHoldClearThenReady(target.tab.id, target.host, { maxRounds: 1 });
+        await waitHoldClearThenReady(target.tab.id, target.host, {
+          maxRounds: 1,
+          formUrl: live.formUrl || NORWALK_PETITION_HOME,
+          origin: target.origin,
+          wipeIfStuck: true
+        });
       } catch (err) {
         if (isNoTabError(err)) {
           await clearStaleAutoRunTab(target.tab.id);
@@ -3799,6 +4019,11 @@ async function runScheduledTick() {
       }
 
       const errText = String(result?.error || "");
+      if (result?.holdWiped || /wipe\+reload|hold-wiped|escaped via wipe/i.test(errText)) {
+        // Wipe already done — continue next cycle on clean session (no restart thrash)
+        if (i < RUNS_PER_MINUTE - 1) await sleep(GAP_BETWEEN_RUNS_MS);
+        continue;
+      }
       if (
         result &&
         result.ok === false &&
@@ -3811,29 +4036,28 @@ async function runScheduledTick() {
           await clearStaleAutoRunTab(target.tab.id);
           break;
         }
-        let cleared = { ok: false };
-        try {
-          cleared = await clearBotOnTab(target.tab.id, target.host, { holdMs: 90000 });
-        } catch (err) {
-          if (isNoTabError(err)) {
-            await clearStaleAutoRunTab(target.tab.id);
-            break;
+        if (/hold|Press & Hold|human|captcha|bot/i.test(errText)) {
+          try {
+            await escapeHoldWithWipe(
+              target.tab.id,
+              live.formUrl || NORWALK_PETITION_HOME,
+              target.origin,
+              "autorun-hold-error-wipe"
+            );
+          } catch (err) {
+            if (isNoTabError(err)) {
+              await clearStaleAutoRunTab(target.tab.id);
+              break;
+            }
           }
-        }
-        if (cleared.ok) {
           if (i < RUNS_PER_MINUTE - 1) await sleep(GAP_BETWEEN_RUNS_MS);
           continue;
         }
-        // Gateway / hard Cloudflare → cool-down. Press & Hold → keep going, watch will retry.
-        if (/502|Bad Gateway|gateway|overloaded|Cloudflare/i.test(errText) && !/hold/i.test(errText)) {
+        // Gateway / hard Cloudflare → cool-down
+        if (/502|Bad Gateway|gateway|overloaded|Cloudflare/i.test(errText)) {
           await escalateBotHold("Rate limit / gateway");
           break;
         }
-        await chrome.storage.session.set({
-          lastRunAt: Date.now(),
-          lastRunOk: false,
-          lastRunError: "Press & Hold still up — auto-run keeps going, watcher retrying"
-        });
         if (i < RUNS_PER_MINUTE - 1) await sleep(GAP_BETWEEN_RUNS_MS);
         continue;
       }
@@ -4239,9 +4463,10 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   lastHostByTab.delete(tabId);
   const settings = await getSettings();
   if (settings.autoRun && settings.autoRunTabId === tabId) {
+    // Don't quit Chrome just because the pinned tab closed — re-pin first.
     await chrome.storage.sync.set({ autoRun: false, autoRunTabId: null });
     await syncAutoRun({ ...settings, autoRun: false });
-    await requestBrowserRestart(`tab-removed-${tabId}`);
+    await recoverAutoRunAfterMissingTab(`tab-removed-${tabId}`);
   }
 });
 
