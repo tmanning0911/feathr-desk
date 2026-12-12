@@ -1,6 +1,16 @@
 .build/
 .DS_Store
-.build/
-.DS_Store
 Feathr Desk.app/
 *.app/
+
+# Secrets / bulk exports
+credentials.json
+token.json
+token*.json
+service_account.json
+.env
+.env.*
+*.pem
+*.p12
+**/__pycache__/
+*.pyc

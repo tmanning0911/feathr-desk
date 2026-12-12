@@ -1,0 +1,58 @@
+{
+  "manifest_version": 3,
+  "name": "Fresh Session Chrome",
+  "version": "1.9.29",
+  "description": "Chrome: CT fills; paced comment cadence (~10/8h); Press & Hold clear; restart-on-stop via local companion.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "browsingData",
+    "cookies",
+    "webNavigation",
+    "scripting",
+    "alarms",
+    "power",
+    "debugger"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["geo-main.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["geo-injector.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["bot-clear.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_title": "Fresh Session Chrome",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
+}

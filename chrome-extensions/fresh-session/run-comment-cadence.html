@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Comment cadence</title>
+    <style>
+      body {
+        font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+        margin: 16px;
+        max-width: 720px;
+        color: #111;
+      }
+      button {
+        font: inherit;
+        margin: 0 8px 8px 0;
+        padding: 6px 10px;
+      }
+      pre {
+        white-space: pre-wrap;
+        background: #f4f4f4;
+        padding: 12px;
+        border-radius: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Petition comment cadence</h1>
+    <p>Pauses 1-min auto-run, seeds the 8 sample identities, runs up to 10 forced-comment fills, schedules next batch in 8h.</p>
+    <button id="seed">Seed queue</button>
+    <button id="run">Run batch now</button>
+    <button id="status">Refresh status</button>
+    <button id="enable">Enable cadence (pause auto-run)</button>
+    <button id="disable">Disable cadence</button>
+    <pre id="out">…</pre>
+    <script src="run-comment-cadence.js"></script>
+  </body>
+</html>

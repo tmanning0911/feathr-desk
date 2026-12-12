@@ -1,0 +1,4274 @@
+importScripts("addresses-ct.js", "identity.js", "cadence-seed.js");
+
+const ALARM_NAME = "freshSessionEvery1m";
+const HOLD_WATCH_ALARM = "freshSessionHoldWatch";
+const COMMENT_CADENCE_ALARM = "freshSessionCommentCadence";
+/**
+ * Chrome alarms can't fire faster than ~1/min, so each tick runs this many cycles.
+ * Realistic ceiling: ~2/min sustained (cycle is ~20–35s with Places).
+ * 3/min only works when address verify hits first try; higher → holds/challenges.
+ */
+const RUNS_PER_MINUTE = 2;
+/** Pause between back-to-back cycles (gives Places / verify modal time to finish). */
+const GAP_BETWEEN_RUNS_MS = 2500;
+/** How long to wait for the "Verify your address" modal to appear. */
+const VERIFY_APPEAR_MS = 12000;
+const VERIFY_POLL_MS = 500;
+/** Extra wait when we hit 502 / Bad Gateway / Cloudflare. */
+const GATEWAY_BACKOFF_MS = [8000, 15000, 30000];
+/** Escalating holds when bot / challenge / rate-limit signals appear (NOT for Press & Hold). */
+const BOT_HOLD_MS = [90000, 180000, 300000, 480000];
+/** Soft pause every N fills (kept rare so 3×/min stays snappy). */
+const SOFT_HOLD_EVERY = 60;
+const SOFT_HOLD_MS_MIN = 20000;
+const SOFT_HOLD_MS_MAX = 40000;
+/** How often to re-check for Press & Hold while auto-run is on. */
+const HOLD_WATCH_MS = 3500;
+/** Local companion (LaunchAgent) — quit+relaunch Chrome when auto-run stops/sticks. */
+const RESTART_HOOK_BASE = "http://127.0.0.1:8766";
+/** Consecutive Press & Hold dead-ends before forcing a browser restart. */
+const HOLD_DEAD_END_RESTART_AFTER = 2;
+/** Debounce duplicate restart POSTs from the service worker. */
+const RESTART_REQUEST_COOLDOWN_MS = 90000;
+
+let tickRunning = false;
+let gatewayStrikes = 0;
+let botHoldStrikes = 0;
+let holdClearRunning = false;
+let holdDeadEndStrikes = 0;
+let lastRestartRequestAt = 0;
+/** Session flag: comment-cadence (or similar) paused auto-run on purpose — don't relaunch. */
+let suppressBrowserRestart = false;
+
+const DEFAULTS = {
+  autoWipe: false,
+  autoRun: false,
+  keepAwake: true,
+  /** When auto-run stops/sticks, ask companion to quit Chrome and reopen clean. */
+  restartOnStop: true,
+  autoRunTabId: null,
+  formUrl: null,
+  exclude: [
+    "accounts.google.com",
+    "mail.google.com",
+    "drive.google.com",
+    "docs.google.com",
+    "calendar.google.com",
+    "login.microsoftonline.com",
+    "github.com",
+    "chatgpt.com",
+    "claude.ai"
+  ]
+};
+
+/** tabId -> last hostname we saw */
+const lastHostByTab = new Map();
+
+const NORWALK_PETITION_HOME =
+  "https://www.change.org/p/tell-mayor-smyth-and-the-city-of-norwalk-to-invest-4-million-in-children-s-mental-health";
+
+/** Fire-and-forget POST/GET to the local Fresh Session companion. */
+async function companionFetch(path, body) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 2500);
+  try {
+    const res = await fetch(`${RESTART_HOOK_BASE}${path}`, {
+      method: body == null ? "GET" : "POST",
+      headers: body == null ? undefined : { "Content-Type": "application/json" },
+      body: body == null ? undefined : JSON.stringify(body),
+      signal: ctrl.signal
+    });
+    const text = await res.text();
+    try {
+      return { ok: res.ok, status: res.status, json: JSON.parse(text) };
+    } catch {
+      return { ok: res.ok, status: res.status, text };
+    }
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Tell companion auto-run is alive (stall watchdog uses this). */
+async function companionHeartbeat(reason, armed) {
+  return companionFetch("/heartbeat", {
+    reason: reason || "tick",
+    armed: !!armed,
+    t: Date.now()
+  });
+}
+
+/**
+ * Ask companion to quit Chrome cleanly, clear stuck change.org cookies, relaunch.
+ * Sets resumeAfterRestart so enable-autorun / onStartup brings the cycle back.
+ */
+async function requestBrowserRestart(reason, { force = false } = {}) {
+  const why = String(reason || "stop");
+  try {
+    const settings = await getSettings();
+    if (!force && settings.restartOnStop === false) {
+      return { ok: false, skipped: true, reason: "restartOnStop-disabled" };
+    }
+    if (!force && suppressBrowserRestart) {
+      return { ok: false, skipped: true, reason: "suppressed" };
+    }
+    const now = Date.now();
+    if (!force && now - lastRestartRequestAt < RESTART_REQUEST_COOLDOWN_MS) {
+      return { ok: false, skipped: true, reason: "cooldown" };
+    }
+    lastRestartRequestAt = now;
+
+    await chrome.storage.sync.set({
+      resumeAfterRestart: true,
+      lastRestartReason: why,
+      lastRestartRequestedAt: now,
+      // Leave auto-run off until enable-autorun / ensurePetitionAutoRun after relaunch
+      autoRun: false,
+      autoRunTabId: null
+    });
+    await chrome.storage.session.set({
+      lastRunAt: now,
+      lastRunOk: false,
+      lastRunError: `Browser restart requested — ${why}`
+    });
+    // Clear stuck change.org state while Chrome can still use browsingData APIs.
+    try {
+      await wipeOrigin("https://www.change.org");
+    } catch {
+      /* companion also tries sqlite clear after quit */
+    }
+    await companionHeartbeat(why, false);
+    const res = await companionFetch("/restart", { reason: why, t: now });
+    return { ok: !!res?.ok, companion: res, reason: why };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err), reason: why };
+  }
+}
+
+async function noteHoldDeadEnd(detail) {
+  holdDeadEndStrikes += 1;
+  await chrome.storage.session.set({
+    lastRunAt: Date.now(),
+    lastRunOk: false,
+    lastRunError:
+      detail ||
+      `Press & Hold dead end (${holdDeadEndStrikes}/${HOLD_DEAD_END_RESTART_AFTER})`
+  });
+  if (holdDeadEndStrikes >= HOLD_DEAD_END_RESTART_AFTER) {
+    holdDeadEndStrikes = 0;
+    await requestBrowserRestart("hold-dead-end");
+    return true;
+  }
+  return false;
+}
+
+function resetHoldDeadEndStrikes() {
+  holdDeadEndStrikes = 0;
+}
+
+/** Prefer the live Norwalk petition tab for auto-run after reload/startup. */
+async function findNorwalkPetitionTab() {
+  const tabs = await chrome.tabs.query({});
+  const home = tabs.find(
+    (t) =>
+      t.url &&
+      /change\.org\/p\/tell-mayor-smyth/i.test(t.url) &&
+      !/\/psf\/|promote_or_share|dashboard/i.test(t.url)
+  );
+  if (home) return home;
+  // Chip-in / share funnel still counts — leave it before pinning auto-run
+  return (
+    tabs.find(
+      (t) =>
+        t.url &&
+        /change\.org\/p\/tell-mayor-smyth/i.test(t.url) &&
+        !/dashboard/i.test(t.url)
+    ) || null
+  );
+}
+
+/** After extension reload, re-pin auto-run onto the open petition tab. */
+async function ensurePetitionAutoRun() {
+  try {
+    let tab = await findNorwalkPetitionTab();
+    if (!tab?.id) return { ok: false, reason: "no-petition-tab" };
+    if (/\/psf\/|promote_or_share/i.test(String(tab.url || ""))) {
+      await chrome.tabs.update(tab.id, { url: NORWALK_PETITION_HOME });
+      await sleep(600);
+      try {
+        tab = await chrome.tabs.get(tab.id);
+      } catch {
+        /* keep prior */
+      }
+    }
+    // Cool-downs from failed clears must not leave autorun parked for minutes.
+    try {
+      await clearBotHold();
+    } catch {
+      /* ignore */
+    }
+    const formUrl =
+      normalizeFormUrl(tab.url) ||
+      normalizeFormUrl(NORWALK_PETITION_HOME) ||
+      (await getSettings()).formUrl;
+    const patch = {
+      autoRun: true,
+      keepAwake: true,
+      autoRunTabId: tab.id,
+      formUrl,
+      resumeAfterRestart: false
+    };
+    await chrome.storage.sync.set(patch);
+    suppressBrowserRestart = false;
+    resetHoldDeadEndStrikes();
+    const settings = await getSettings();
+    await syncAutoRun(settings);
+    // Clear Press & Hold / "internet bot" Verify while ticks continue.
+    try {
+      waitHoldClearThenReady(tab.id, hostFromUrl(tab.url || ""), { maxRounds: 2 }).catch(
+        () => {}
+      );
+    } catch {
+      /* ignore */
+    }
+    runScheduledTick();
+    return { ok: true, tabId: tab.id, formUrl: patch.formUrl };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const cur = await chrome.storage.sync.get(null);
+  const next = { ...DEFAULTS, ...cur };
+  if (!Array.isArray(next.exclude)) next.exclude = DEFAULTS.exclude;
+  await chrome.storage.sync.set(next);
+  await setGeoSpoof({
+    latitude: 41.1176,
+    longitude: -73.4082,
+    city: "Norwalk",
+    state: "CT",
+    zip: "06854"
+  });
+  await syncAutoRun(next);
+  // Reload wipes the in-memory alarm; re-attach to the open petition tab.
+  await ensurePetitionAutoRun();
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  const settings = await getSettings();
+  const stored = await chrome.storage.local.get("geoSpoof");
+  if (!stored.geoSpoof) {
+    await setGeoSpoof({
+      latitude: 41.1176,
+      longitude: -73.4082,
+      city: "Norwalk",
+      state: "CT",
+      zip: "06854"
+    });
+  }
+  await syncAutoRun(settings);
+  const syncFlags = await chrome.storage.sync.get({ resumeAfterRestart: false });
+  // After companion relaunch (or cold start with auto-run off), re-pin petition.
+  if (!settings.autoRun || syncFlags.resumeAfterRestart) {
+    await ensurePetitionAutoRun();
+  }
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "sync" && (changes.autoWipe || changes.autoRun)) {
+    getSettings().then(async (s) => updateBadge(s, await getRunCount()));
+  }
+  if (area === "local" && changes.runCount) {
+    getSettings().then((s) => updateBadge(s, changes.runCount.newValue));
+  }
+});
+
+function updateBadge(settings, runCount) {
+  if (settings.autoRun) {
+    const n = Number(runCount) || 0;
+    const text = n > 999 ? "999+" : String(n);
+    chrome.action.setBadgeText({ text });
+    chrome.action.setBadgeBackgroundColor({ color: "#002269" });
+  } else if (settings.autoWipe) {
+    chrome.action.setBadgeText({ text: "ON" });
+    chrome.action.setBadgeBackgroundColor({ color: "#002269" });
+  } else {
+    chrome.action.setBadgeText({ text: "" });
+  }
+}
+
+async function getRunCount() {
+  const { runCount } = await chrome.storage.local.get({ runCount: 0 });
+  return Number(runCount) || 0;
+}
+
+async function bumpRunCount() {
+  const next = (await getRunCount()) + 1;
+  await chrome.storage.local.set({ runCount: next });
+  const settings = await getSettings();
+  updateBadge(settings, next);
+  return next;
+}
+
+async function resetRunCount() {
+  await chrome.storage.local.set({ runCount: 0 });
+  const settings = await getSettings();
+  updateBadge(settings, 0);
+  return 0;
+}
+
+/** —— Paced comment cadence (~10 comments / 8 hours) —— */
+async function getCommentCadence() {
+  const { commentCadence } = await chrome.storage.local.get({ commentCadence: null });
+  const base = {
+    ...COMMENT_CADENCE_DEFAULTS,
+    queue: [],
+    skipped: [],
+    done: [],
+    lastBatchAt: null,
+    nextBatchAt: null,
+    lastBatchResults: [],
+    batchRunning: false
+  };
+  return commentCadence && typeof commentCadence === "object"
+    ? { ...base, ...commentCadence }
+    : base;
+}
+
+async function setCommentCadenceState(patch) {
+  const cur = await getCommentCadence();
+  const next = { ...cur, ...patch };
+  await chrome.storage.local.set({ commentCadence: next });
+  return next;
+}
+
+function enrichCadenceIdentity(row, runCount) {
+  const city = row.city || "Norwalk";
+  const state = row.state || "CT";
+  const zip = row.zip || "06854";
+  const street = row.street || row.address1 || null;
+  const geo =
+    row.latitude != null && row.longitude != null
+      ? { latitude: row.latitude, longitude: row.longitude }
+      : coordsFor(city);
+  return {
+    firstName: row.firstName,
+    lastName: row.lastName,
+    email: String(row.email || "").toLowerCase(),
+    street,
+    address1: street,
+    city,
+    state,
+    stateName: "Connecticut",
+    zip,
+    location: street ? `${street}, ${city}, ${state} ${zip}` : `${city}, ${state} ${zip}`,
+    latitude: geo.latitude,
+    longitude: geo.longitude,
+    phase: row.phase || "cadence",
+    addressValidated: row.addressValidated != null ? !!row.addressValidated : true,
+    addressValidation: row.addressValidation || "cadence-seed",
+    comment: row.comment ? String(row.comment) : null,
+    commentEvery: 1,
+    commentSlot: true,
+    cadence: true,
+    runCountHint: runCount
+  };
+}
+
+async function seedCommentCadence({ onlyIfEmpty = false } = {}) {
+  const cur = await getCommentCadence();
+  if (onlyIfEmpty && Array.isArray(cur.queue) && cur.queue.length) {
+    return { ok: true, skippedSeed: true, cadence: cur };
+  }
+  const queue = [];
+  const skipped = [];
+  for (const row of COMMENT_CADENCE_SEED) {
+    const enriched = enrichCadenceIdentity(row, await getRunCount());
+    if (row.status === "skip_already_signed") {
+      skipped.push({ ...enriched, status: row.status, note: row.note || null });
+      continue;
+    }
+    queue.push({ ...enriched, status: "queued" });
+    try {
+      await markEmailUsed(enriched.email);
+    } catch {
+      /* ignore */
+    }
+    if (enriched.comment) {
+      try {
+        await markCommentUsed(enriched.comment);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  const next = await setCommentCadenceState({
+    queue,
+    skipped,
+    enabled: cur.enabled,
+    seededAt: Date.now()
+  });
+  return {
+    ok: true,
+    queued: queue.length,
+    skipped: skipped.length,
+    cadence: next
+  };
+}
+
+async function takeNextCadenceIdentity(runCount) {
+  const cur = await getCommentCadence();
+  if (cur.queue?.length) {
+    const next = cur.queue[0];
+    const rest = cur.queue.slice(1);
+    await setCommentCadenceState({ queue: rest });
+    const id = enrichCadenceIdentity(next, runCount);
+    if (!id.comment && cur.forceComment !== false) {
+      id.comment = await pickSupportComment();
+    }
+    // Prefer a real CT street from the corpus when seed lacked one (do not burn emails)
+    if (!id.street) {
+      try {
+        let addr = null;
+        let validated = { ok: false };
+        for (let i = 0; i < 5; i++) {
+          addr = pickAddress(runCount);
+          validated = validateAddress(addr);
+          if (validated.ok && addr?.street) break;
+        }
+        if (addr?.street) {
+          id.street = String(addr.street).trim();
+          id.address1 = id.street;
+          id.city = addr.city || id.city;
+          id.state = addr.state || id.state;
+          id.zip = addr.zip || id.zip;
+          id.location = `${id.street}, ${id.city}, ${id.state} ${id.zip}`;
+          if (addr.lat != null && addr.lng != null) {
+            id.latitude = addr.lat;
+            id.longitude = addr.lng;
+          } else {
+            const g = coordsFor(id.city);
+            id.latitude = g.latitude;
+            id.longitude = g.longitude;
+          }
+          id.addressValidated = !!validated.ok;
+          id.addressValidation = validated.reason || "cadence-addr";
+        }
+      } catch {
+        /* keep seed city/zip */
+      }
+    }
+    return id;
+  }
+  // Generate fresh holyrosary identity with forced comment
+  const identity = await generateIdentity(runCount);
+  if (!identity.comment) {
+    identity.comment = await pickSupportComment();
+  }
+  identity.cadence = true;
+  identity.commentEvery = 1;
+  identity.commentSlot = true;
+  return identity;
+}
+
+async function scheduleNextCommentCadence(fromMs = Date.now()) {
+  const cur = await getCommentCadence();
+  const interval = Number(cur.intervalMs) || COMMENT_CADENCE_DEFAULTS.intervalMs;
+  const when = fromMs + interval;
+  await setCommentCadenceState({ nextBatchAt: when });
+  try {
+    await chrome.alarms.clear(COMMENT_CADENCE_ALARM);
+    await chrome.alarms.create(COMMENT_CADENCE_ALARM, { when });
+  } catch {
+    /* ignore */
+  }
+  return when;
+}
+
+async function runCommentCadenceBatch({ limit } = {}) {
+  const cur = await getCommentCadence();
+  if (cur.batchRunning) {
+    return { ok: false, error: "batch already running", cadence: cur };
+  }
+  const batchSize = Math.max(1, Math.min(Number(limit) || cur.batchSize || 10, 10));
+  await setCommentCadenceState({ batchRunning: true, enabled: true });
+
+  // Pause fast auto-run so cadence owns the petition tab
+  const settings = await getSettings();
+  const priorAutoRun = !!settings.autoRun;
+  if (cur.pauseAutoRun !== false && settings.autoRun) {
+    await chrome.storage.sync.set({ autoRun: false });
+    await syncAutoRun({ ...settings, autoRun: false });
+  }
+
+  const results = [];
+  let tab = await findNorwalkPetitionTab();
+  if (!tab?.id) {
+    tab = await chrome.tabs.create({
+      url: COMMENT_CADENCE_DEFAULTS.petitionUrl,
+      active: true
+    });
+    await sleep(2500);
+  } else {
+    await chrome.tabs.update(tab.id, {
+      active: true,
+      url: COMMENT_CADENCE_DEFAULTS.petitionUrl
+    });
+    await sleep(1500);
+  }
+
+  try {
+    for (let i = 0; i < batchSize; i++) {
+      try {
+        tab = await chrome.tabs.get(tab.id);
+      } catch {
+        tab = await findNorwalkPetitionTab();
+        if (!tab?.id) break;
+      }
+      const host = hostFromUrl(tab.url || COMMENT_CADENCE_DEFAULTS.petitionUrl);
+      const origin = originFromUrl(tab.url || COMMENT_CADENCE_DEFAULTS.petitionUrl);
+      const runCountBefore = await getRunCount();
+      const identity = await takeNextCadenceIdentity(runCountBefore);
+
+      // Soft wipe between identities so Change.org doesn't glue sessions
+      try {
+        await wipeOrigin(origin || "https://www.change.org", { tabId: tab.id });
+        await chrome.tabs.update(tab.id, { url: COMMENT_CADENCE_DEFAULTS.petitionUrl });
+        await waitForTabComplete(tab.id);
+        await sleep(800);
+      } catch {
+        /* continue */
+      }
+
+      const fill = await fillSubmitResetTab(
+        tab,
+        host,
+        origin,
+        settings.exclude,
+        COMMENT_CADENCE_DEFAULTS.petitionUrl,
+        { forcedIdentity: identity }
+      );
+      const entry = {
+        at: Date.now(),
+        ok: !!fill?.ok,
+        email: identity.email,
+        name: `${identity.firstName} ${identity.lastName}`,
+        comment: identity.comment,
+        error: fill?.error || null,
+        runCount: fill?.runCount ?? null
+      };
+      results.push(entry);
+      const done = [...((await getCommentCadence()).done || []), entry].slice(-200);
+      await setCommentCadenceState({ done, lastBatchResults: results });
+
+      if (i < batchSize - 1) {
+        const gap = randBetween(
+          Number(cur.gapMsMin) || 45000,
+          Number(cur.gapMsMax) || 90000
+        );
+        await sleep(gap);
+      }
+    }
+  } finally {
+    const nextBatchAt = await scheduleNextCommentCadence(Date.now());
+    await setCommentCadenceState({
+      batchRunning: false,
+      lastBatchAt: Date.now(),
+      nextBatchAt,
+      priorAutoRun
+    });
+  }
+
+  return {
+    ok: true,
+    attempted: results.length,
+    succeeded: results.filter((r) => r.ok).length,
+    results,
+    nextBatchAt: (await getCommentCadence()).nextBatchAt,
+    priorAutoRun
+  };
+}
+
+function originFromUrl(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
+function hostFromUrl(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return u.hostname;
+  } catch {
+    return null;
+  }
+}
+
+function isExcluded(hostname, exclude) {
+  if (!hostname) return true;
+  const list = exclude || [];
+  return list.some((entry) => {
+    const e = String(entry || "").trim().toLowerCase();
+    if (!e) return false;
+    const h = hostname.toLowerCase();
+    return h === e || h.endsWith("." + e);
+  });
+}
+
+function registrableDomain(hostname) {
+  const h = String(hostname || "")
+    .toLowerCase()
+    .replace(/^\./, "");
+  if (!h || h === "localhost") return h;
+  const parts = h.split(".").filter(Boolean);
+  if (parts.length <= 2) return h;
+  // Simple eTLD+1 (good enough for change.org / google.com style hosts)
+  const multi = new Set(["co.uk", "com.au", "co.jp", "com.br"]);
+  const last2 = parts.slice(-2).join(".");
+  if (multi.has(last2) && parts.length >= 3) return parts.slice(-3).join(".");
+  return last2;
+}
+
+function cookieRemoveUrl(cookie) {
+  const domain = String(cookie.domain || "").replace(/^\./, "");
+  const scheme = cookie.secure ? "https" : "http";
+  const path = cookie.path || "/";
+  return `${scheme}://${domain}${path}`;
+}
+
+function isRelatedTrackerHost(cookieDomain, siteBase) {
+  const d = String(cookieDomain || "")
+    .toLowerCase()
+    .replace(/^\./, "");
+  if (!d) return false;
+  if (d === siteBase || d.endsWith("." + siteBase)) return true;
+  // HUMAN / PerimeterX only — never sweep cloudflare.com / akamai globally
+  const trackers = [
+    "perimeterx.net",
+    "px-cloud.net",
+    "px-cdn.net",
+    "pxchk.net",
+    "humansecurity.com",
+    "humanwebservices.com"
+  ];
+  return trackers.some((t) => d === t || d.endsWith("." + t));
+}
+
+function isPxCookieName(name) {
+  return /^_px|_px\d|pxvid|pxcts|__px/i.test(String(name || ""));
+}
+
+function cookieBelongsToWipe(cookie, siteBase) {
+  const d = String(cookie.domain || "")
+    .toLowerCase()
+    .replace(/^\./, "");
+  if (d === siteBase || d.endsWith("." + siteBase)) return true;
+  if (isRelatedTrackerHost(cookie.domain, siteBase)) return true;
+  return false;
+}
+
+async function countSiteCookies(siteBase) {
+  try {
+    const all = await chrome.cookies.getAll({});
+    let site = 0;
+    let px = 0;
+    const samples = [];
+    for (const c of all) {
+      if (!cookieBelongsToWipe(c, siteBase)) continue;
+      const d = String(c.domain || "")
+        .toLowerCase()
+        .replace(/^\./, "");
+      const onSite = d === siteBase || d.endsWith("." + siteBase);
+      if (onSite) site += 1;
+      else px += 1;
+      if (samples.length < 8) samples.push(`${c.name}@${c.domain}`);
+    }
+    return { total: site + px, site, px, samples };
+  } catch {
+    return { total: -1, site: -1, px: -1, samples: [] };
+  }
+}
+
+async function removeMatchingCookies(siteBase) {
+  let removed = 0;
+  const all = await chrome.cookies.getAll({});
+  for (const c of all) {
+    if (!cookieBelongsToWipe(c, siteBase)) continue;
+    const opts = { url: cookieRemoveUrl(c), name: c.name };
+    if (c.storeId) opts.storeId = c.storeId;
+    if (c.partitionKey) opts.partitionKey = c.partitionKey;
+    try {
+      const ok = await chrome.cookies.remove(opts);
+      if (ok) removed += 1;
+    } catch {
+      /* ignore */
+    }
+  }
+  return removed;
+}
+
+/**
+ * Fast wipe for the auto cycle: cookies (+ localStorage via browsingData) only.
+ * Skips cache/IDB/serviceWorkers/in-page scripts — those were the slow "not clearing" stall.
+ */
+async function wipeOriginFast(origin) {
+  if (!origin) return { ok: false, error: "No origin" };
+  let base = null;
+  try {
+    base = registrableDomain(new URL(origin).hostname);
+  } catch {
+    return { ok: false, error: "Bad origin" };
+  }
+  const origins = [
+    ...new Set([
+      origin,
+      `https://${base}`,
+      `http://${base}`,
+      `https://www.${base}`,
+      `http://www.${base}`
+    ])
+  ];
+  try {
+    if (chrome.browsingData?.remove) {
+      await chrome.browsingData.remove(
+        { origins, since: 0 },
+        { cookies: true, localStorage: true }
+      );
+    }
+  } catch {
+    /* cookies API below is enough */
+  }
+  let cookiesRemoved = 0;
+  try {
+    cookiesRemoved = await removeMatchingCookies(base);
+  } catch {
+    /* ignore */
+  }
+  return {
+    ok: true,
+    origin,
+    base,
+    cookiesRemoved,
+    verified: false,
+    fast: true,
+    via: "cookies-fast"
+  };
+}
+
+/**
+ * Hard wipe: origin storage + site eTLD+1 cookies + HUMAN/PX cookies.
+ * Chrome: browsingData + cookies API. Safari: cookies API + in-page storage clear
+ * (browsingData / debugger are not available in Safari Web Extensions).
+ */
+async function wipeOrigin(origin, { tabId } = {}) {
+  if (!origin) return { ok: false, error: "No origin" };
+
+  let host = null;
+  let base = null;
+  try {
+    const u = new URL(origin);
+    host = u.hostname;
+    base = registrableDomain(host);
+  } catch {
+    return { ok: false, error: "Bad origin" };
+  }
+
+  const before = await countSiteCookies(base);
+  const hasBrowsingData =
+    typeof chrome !== "undefined" &&
+    chrome.browsingData &&
+    typeof chrome.browsingData.remove === "function";
+
+  const origins = [
+    ...new Set(
+      [
+        origin,
+        `https://${base}`,
+        `http://${base}`,
+        `https://www.${base}`,
+        `http://www.${base}`,
+        host !== base ? `https://${host}` : null,
+        host !== base ? `http://${host}` : null
+      ].filter(Boolean)
+    )
+  ];
+
+  if (hasBrowsingData) {
+    const dataTypes = {
+      cacheStorage: true,
+      cookies: true,
+      fileSystems: true,
+      indexedDB: true,
+      localStorage: true,
+      serviceWorkers: true,
+      webSQL: true,
+      cache: true
+    };
+    try {
+      await chrome.browsingData.remove({ origins, since: 0 }, dataTypes);
+    } catch {
+      try {
+        const { cache, ...rest } = dataTypes;
+        await chrome.browsingData.remove({ origins, since: 0 }, rest);
+      } catch (err) {
+        // Fall through to cookies-only path (Safari / restricted browsers)
+        console.warn("browsingData.remove failed, using cookies path", err);
+      }
+    }
+  }
+
+  let cookiesRemoved = 0;
+  try {
+    cookiesRemoved += await removeMatchingCookies(base);
+  } catch {
+    /* ignore */
+  }
+
+  // In-page storage clear — critical on Safari where browsingData is missing
+  if (tabId != null) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: async () => {
+          try {
+            localStorage.clear();
+          } catch {
+            /* ignore */
+          }
+          try {
+            sessionStorage.clear();
+          } catch {
+            /* ignore */
+          }
+          try {
+            document.cookie.split(";").forEach((c) => {
+              const name = c.split("=")[0]?.trim();
+              if (!name) return;
+              document.cookie = `${name}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/`;
+              document.cookie = `${name}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/;domain=${location.hostname}`;
+              const parts = location.hostname.split(".");
+              if (parts.length >= 2) {
+                const root = parts.slice(-2).join(".");
+                document.cookie = `${name}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/;domain=.${root}`;
+              }
+            });
+          } catch {
+            /* ignore */
+          }
+          try {
+            if (indexedDB?.databases) {
+              const dbs = await indexedDB.databases();
+              await Promise.all(
+                (dbs || []).map(
+                  (db) =>
+                    new Promise((resolve) => {
+                      if (!db?.name) return resolve();
+                      const req = indexedDB.deleteDatabase(db.name);
+                      req.onsuccess = req.onerror = req.onblocked = () => resolve();
+                    })
+                )
+              );
+            }
+          } catch {
+            /* ignore */
+          }
+          try {
+            if (window.caches?.keys) {
+              const keys = await caches.keys();
+              await Promise.all(keys.map((k) => caches.delete(k)));
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      });
+    } catch {
+      /* tab may be mid-navigation */
+    }
+  }
+
+  try {
+    cookiesRemoved += await removeMatchingCookies(base);
+  } catch {
+    /* ignore */
+  }
+  const after = await countSiteCookies(base);
+  const verified = after.total === 0;
+  const dropped = before.total >= 0 && after.total >= 0 ? before.total - after.total : cookiesRemoved;
+
+  return {
+    ok: verified || dropped > 0 || cookiesRemoved > 0,
+    origin,
+    base,
+    originsCleared: origins.length,
+    cookiesRemoved,
+    before,
+    after,
+    dropped,
+    hard: true,
+    verified,
+    via: hasBrowsingData ? "browsingData+cookies" : "cookies+script (Safari)",
+    error: verified
+      ? null
+      : after.total > 0
+        ? `Hard wipe ran; ${after.total} cookie(s) still present (${(after.samples || []).slice(0, 4).join(", ")})`
+        : null
+  };
+}
+
+async function getSettings() {
+  const cur = await chrome.storage.sync.get(DEFAULTS);
+  return {
+    autoWipe: !!cur.autoWipe,
+    autoRun: !!cur.autoRun,
+    keepAwake: cur.keepAwake !== false,
+    restartOnStop: cur.restartOnStop !== false,
+    autoRunTabId: cur.autoRunTabId ?? null,
+    formUrl: cur.formUrl || null,
+    exclude: Array.isArray(cur.exclude) ? cur.exclude : DEFAULTS.exclude
+  };
+}
+
+/** Prefer a clean form URL (Google Forms viewform; Change.org petition home). */
+function normalizeFormUrl(url) {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    if (/google\.[^/]+$/i.test(u.hostname) || u.hostname.includes("google.com")) {
+      if (/\/forms\//i.test(u.pathname)) {
+        u.pathname = u.pathname
+          .replace(/\/formResponse\/?$/i, "/viewform")
+          .replace(/\/closedform\/?$/i, "/viewform");
+        if (!/\/viewform/i.test(u.pathname) && /\/forms\/d\/e\/[^/]+/i.test(u.pathname)) {
+          u.pathname = u.pathname.replace(/\/?$/, "") + "/viewform";
+        }
+        u.hash = "";
+      }
+    }
+    // Change.org: keep /p/<slug> petition home; drop thank/share/auth junk
+    if (/(^|\.)change\.org$/i.test(u.hostname)) {
+      const m = u.pathname.match(/^(\/p\/[^/]+)/i);
+      if (m) {
+        u.pathname = m[1];
+      }
+      // Strip tracking / post-sign noise; keep recruiter only if already present in saved form
+      const keep = new Set(["recruiter", "recruited_by_id", "utm_source", "utm_campaign", "utm_medium", "share_id"]);
+      [...u.searchParams.keys()].forEach((k) => {
+        if (/thank|signed|share|donate|comment|auth|login|next/i.test(k)) {
+          u.searchParams.delete(k);
+        }
+      });
+      u.hash = "";
+    }
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+function isThankYouUrl(url) {
+  if (!url) return false;
+  return /formResponse|thank|confirmation|submitted|\/signed|already.?signed|share[_-]?petition|take.?the.?next.?step/i.test(
+    url
+  );
+}
+
+/** Change.org post-sign screens (share / donate / comment) even when URL barely changes. */
+async function pageLooksPostSign(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const t = `${document.title || ""}\n${(document.body?.innerText || "").slice(0, 3500)}`;
+        return (
+          /thank you for (signing|your signature)/i.test(t) ||
+          /you('ve| have) signed/i.test(t) ||
+          /already signed/i.test(t) ||
+          /share this petition/i.test(t) ||
+          /take the next step/i.test(t) ||
+          /leave a comment/i.test(t) ||
+          /i can'?t do anything now/i.test(t) ||
+          /help promote this petition/i.test(t)
+        );
+      }
+    });
+    return !!results?.[0]?.result;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Tap a share control without posting to social.
+ * Prefer Copy link / "I'll share instead" / generic Share — never Facebook/Twitter/WhatsApp send.
+ */
+async function nudgeShareWithoutPosting(tabId) {
+  const beforeTabs = new Set((await chrome.tabs.query({})).map((t) => t.id).filter(Boolean));
+  try {
+    const nav = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: false },
+      func: () => {
+        const label = (el) =>
+          `${el.textContent || ""} ${el.getAttribute("aria-label") || ""} ${el.getAttribute("title") || ""} ${el.getAttribute("data-testid") || ""}`
+            .replace(/\s+/g, " ")
+            .trim();
+        const nodes = [...document.querySelectorAll("a[href], button, [role='button'], [data-testid]")];
+        // 1) Copy link — counts as share, no social login
+        for (const el of nodes) {
+          const text = label(el);
+          if (!text || text.length > 80) continue;
+          if (/copy\s*(link|url)|copy\s+to\s+clipboard|^copy$/i.test(text)) {
+            try {
+              el.click();
+              return { ok: true, kind: "copy-link", text: text.slice(0, 60) };
+            } catch {
+              /* try next */
+            }
+          }
+        }
+        // 2) "I'll share instead" / Share this petition / Share (not channel-specific)
+        for (const el of nodes) {
+          const text = label(el);
+          if (!text || text.length > 90) continue;
+          if (/facebook|twitter|x\.com|whatsapp|messenger|reddit|linkedin|mailto|email|sms|text message|chip in|donate/i.test(text)) {
+            continue;
+          }
+          if (
+            /i[’']?ll share instead|share instead|share this petition|^share$|share now|help (us )?share/i.test(
+              text
+            )
+          ) {
+            try {
+              el.click();
+              return { ok: true, kind: "share-ui", text: text.slice(0, 60) };
+            } catch {
+              /* try next */
+            }
+          }
+        }
+        return { ok: false };
+      }
+    });
+    const hit = (nav || []).map((r) => r?.result).find((r) => r?.ok);
+    if (hit?.ok) {
+      await sleep(500);
+      // Close any social tabs the click spawned — we don't actually share there
+      try {
+        const after = await chrome.tabs.query({});
+        for (const t of after) {
+          if (!t?.id || beforeTabs.has(t.id)) continue;
+          if (/facebook\.com|twitter\.com|x\.com|whatsapp\.|linkedin\.|reddit\.|mailto:/i.test(String(t.url || ""))) {
+            try {
+              await chrome.tabs.remove(t.id);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+      // If a share sheet / copy toast appeared, soft-dismiss
+      try {
+        await cdpClickButtonByLabel(tabId, "^close$|^done$|^ok$|dismiss|not now");
+      } catch {
+        /* ignore */
+      }
+      return hit;
+    }
+  } catch {
+    /* ignore */
+  }
+  return { ok: false };
+}
+
+/** Dismiss Change.org share/donate/comment gates so wipe can proceed. */
+/**
+ * Change.org post-sign funnel: chip-in → amplify/video → share.
+ * Must await + multi-pass — fire-and-forget before wipe leaves the cycle stuck.
+ */
+async function dismissPostSignModals(tabId, rounds = 4) {
+  const skipLabels = [
+    "sorry[,\\u2019']?\\s*i can[\\u2019']?t do anything right now",
+    "i can[\\u2019']?t do anything right now",
+    "no[,\\u2019']?\\s*i[\\u2019']?ll share instead",
+    "i can[\\u2019']?t do anything",
+    "skip for now",
+    "^skip$",
+    "not now",
+    "no thanks",
+    "maybe later",
+    "continue without",
+    "^close$",
+    "^dismiss$"
+    // NOTE: do not match bare "Continue" — on chip-in that advances donate, not skip
+  ];
+  const clicked = [];
+  for (let round = 0; round < rounds; round++) {
+    let advanced = false;
+
+    // Prefer navigating the skip <a href> — CDP text clicks often miss these links
+    try {
+      const nav = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: false },
+        func: () => {
+          const want =
+            /sorry[,’']?\s*i can[’']?t do anything|i can[’']?t do anything right now|share instead|skip for now|^skip$|not now|no thanks|maybe later|continue without|no[, ]?i[’']?ll pass|i[’']?ll pass|^close$|^dismiss$/i;
+          const nodes = [...document.querySelectorAll("a[href], button, [role='button'], [data-testid]")];
+          for (const el of nodes) {
+            const text = `${el.textContent || ""} ${el.getAttribute("aria-label") || ""} ${el.getAttribute("data-testid") || ""}`
+              .replace(/\s+/g, " ")
+              .trim();
+            if (!text || text.length > 120) continue;
+            if (!want.test(text)) continue;
+            if (/sign in|log in|create account|facebook|google|apple|yes,? i[’']?ll chip|chip in \$\d|add your voice/i.test(text)) {
+              continue;
+            }
+            const href = el.getAttribute("href") || el.href || "";
+            if (href && /^https?:/i.test(href)) {
+              return { ok: true, text: text.slice(0, 60), href };
+            }
+            try {
+              el.click();
+              return { ok: true, text: text.slice(0, 60), href: null };
+            } catch {
+              /* ignore */
+            }
+          }
+          // Fallback: any /psf/ exit link that is not chip-in/donate
+          for (const a of document.querySelectorAll("a[href]")) {
+            const href = a.getAttribute("href") || "";
+            const text = (a.textContent || "").replace(/\s+/g, " ").trim();
+            if (/chip|donate|membership|share on|facebook|twitter|whatsapp/i.test(text + href)) continue;
+            if (/signatures\/confirm|\/p\/[^/]+\/?(?:\?|$)/i.test(href) || /skip|can.?t do|not now/i.test(text)) {
+              if (/^https?:/i.test(href) || href.startsWith("/")) {
+                return { ok: true, text: (text || "psf-exit").slice(0, 60), href: a.href || href };
+              }
+            }
+          }
+          return { ok: false };
+        }
+      });
+      const hit = (nav || []).map((r) => r?.result).find((r) => r?.ok);
+      if (hit?.href) {
+        await chrome.tabs.update(tabId, { url: hit.href });
+        clicked.push(hit.text || "skip-href");
+        advanced = true;
+        await sleep(900);
+      } else if (hit?.ok) {
+        clicked.push(hit.text || "skip-click");
+        advanced = true;
+        await sleep(700);
+      }
+    } catch {
+      /* ignore */
+    }
+
+    if (!advanced) {
+      for (const re of skipLabels) {
+        try {
+          const hit = await cdpClickButtonByLabel(tabId, re);
+          if (hit?.ok) {
+            clicked.push(hit.text || re);
+            advanced = true;
+            await sleep(700);
+            break;
+          }
+        } catch {
+          /* try next label */
+        }
+      }
+    }
+    if (!advanced) break;
+    // Leave PSF funnel ASAP
+    try {
+      const t = await chrome.tabs.get(tabId);
+      if (!/\/psf\/|\/promote/i.test(String(t?.url || ""))) break;
+    } catch {
+      break;
+    }
+  }
+  return { ok: clicked.length > 0, clicked };
+}
+
+/**
+ * After wipe: land on petition/form home fast.
+ * One navigation + short wait (no double reload unless needed).
+ */
+async function navigateHomeClean(tabId, homeUrl) {
+  if (!homeUrl) throw new Error("No home URL to return to");
+  const u = new URL(homeUrl);
+  u.searchParams.set("_fs", String(Date.now()));
+  await chrome.tabs.update(tabId, { url: u.toString() });
+  try {
+    await waitForTabComplete(tabId, 8000);
+  } catch {
+    /* continue — page may already be usable */
+  }
+  await sleep(150);
+  return { ok: true, homeUrl };
+}
+
+function isNoTabError(err) {
+  return /no tab with id/i.test(String(err?.message || err || ""));
+}
+
+async function tabAlive(tabId) {
+  if (tabId == null) return false;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return !!(tab && tab.id != null);
+  } catch {
+    return false;
+  }
+}
+
+/** Drop pinned auto-run tab if it was closed so we stop hammering a dead id. */
+async function clearStaleAutoRunTab(deadTabId) {
+  try {
+    const settings = await getSettings();
+    if (settings.autoRunTabId == null) return;
+    if (deadTabId != null && settings.autoRunTabId !== deadTabId) return;
+    const alive = await tabAlive(settings.autoRunTabId);
+    if (alive) return;
+    const wasRunning = !!settings.autoRun;
+    await chrome.storage.sync.set({ autoRunTabId: null, autoRun: false });
+    await chrome.storage.session.set({
+      lastRunAt: Date.now(),
+      lastRunOk: false,
+      lastRunError: `Tab closed (id ${settings.autoRunTabId}) — auto-run off. Restarting Chrome for a clean session…`
+    });
+    await syncAutoRun({ ...settings, autoRun: false, autoRunTabId: null });
+    if (wasRunning) {
+      await requestBrowserRestart(`tab-closed-${settings.autoRunTabId}`);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function findPetitionTab() {
+  const settings = await getSettings();
+  if (settings.autoRunTabId != null) {
+    try {
+      const tab = await chrome.tabs.get(settings.autoRunTabId);
+      if (tab?.url && originFromUrl(tab.url)) {
+        return {
+          tab,
+          origin: originFromUrl(tab.url),
+          host: hostFromUrl(tab.url)
+        };
+      }
+    } catch {
+      /* fall through */
+    }
+  }
+  if (settings.formUrl) {
+    const want = normalizeFormUrl(settings.formUrl);
+    const tabs = await chrome.tabs.query({});
+    const hit = tabs.find((t) => t.url && normalizeFormUrl(t.url) === want);
+    if (hit) {
+      return { tab: hit, origin: originFromUrl(hit.url), host: hostFromUrl(hit.url) };
+    }
+  }
+  const petitions = await chrome.tabs.query({ url: ["*://www.change.org/p/*", "*://change.org/p/*"] });
+  const live = petitions.find((t) => t.url && !/\/psf\/|\/promote|\/actions|\/dashboard/i.test(t.url));
+  if (live) {
+    return { tab: live, origin: originFromUrl(live.url), host: hostFromUrl(live.url) };
+  }
+  return { tab: null, origin: null, host: null };
+}
+
+async function getActiveHttpTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const origin = tab?.url ? originFromUrl(tab.url) : null;
+  const host = tab?.url ? hostFromUrl(tab.url) : null;
+  if (origin && /^https?:/i.test(tab.url || "")) {
+    return { tab, origin, host };
+  }
+  // Popup / extensions page active — fall back to saved petition tab
+  return findPetitionTab();
+}
+
+async function getTargetTab(preferredTabId) {
+  if (preferredTabId != null) {
+    try {
+      const tab = await chrome.tabs.get(preferredTabId);
+      if (tab?.url && originFromUrl(tab.url)) {
+        return {
+          tab,
+          origin: originFromUrl(tab.url),
+          host: hostFromUrl(tab.url)
+        };
+      }
+    } catch (err) {
+      if (isNoTabError(err)) {
+        await clearStaleAutoRunTab(preferredTabId);
+      }
+    }
+  }
+  return getActiveHttpTab();
+}
+
+async function injectFill(tabId) {
+  if (!(await tabAlive(tabId))) {
+    throw new Error(`No tab with id: ${tabId}`);
+  }
+  await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    files: ["bot-clear.js", "fill.js"]
+  });
+}
+
+async function injectBotClear(tabId) {
+  if (!(await tabAlive(tabId))) {
+    throw new Error(`No tab with id: ${tabId}`);
+  }
+  await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    files: ["bot-clear.js"]
+  });
+}
+
+async function getBotClearMemory(host) {
+  const { botClearMemory } = await chrome.storage.local.get({ botClearMemory: {} });
+  const map = botClearMemory && typeof botClearMemory === "object" ? botClearMemory : {};
+  const key = String(host || "").toLowerCase();
+  return Array.isArray(map[key]) ? map[key] : [];
+}
+
+async function rememberBotClear(host, strategy) {
+  if (!host || !strategy?.selector) return;
+  const key = String(host).toLowerCase();
+  const { botClearMemory } = await chrome.storage.local.get({ botClearMemory: {} });
+  const map = botClearMemory && typeof botClearMemory === "object" ? { ...botClearMemory } : {};
+  const list = Array.isArray(map[key]) ? [...map[key]] : [];
+  const idx = list.findIndex(
+    (t) => t.kind === strategy.kind && t.selector === strategy.selector
+  );
+  const next = {
+    kind: strategy.kind,
+    selector: strategy.selector,
+    holdMs: strategy.holdMs || 32000,
+    label: strategy.label || "",
+    hits: (idx >= 0 ? Number(list[idx].hits) || 0 : 0) + 1,
+    lastOk: Date.now()
+  };
+  if (idx >= 0) list.splice(idx, 1);
+  list.unshift(next);
+  map[key] = list.slice(0, 12);
+  await chrome.storage.local.set({ botClearMemory: map });
+  return next;
+}
+
+/**
+ * Show a red aim ring at viewport coords so we can see if the click is on the Hold button.
+ */
+async function showHoldAim(tabId, x, y) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (cx, cy) => {
+        document.getElementById("__fs_hold_aim")?.remove();
+        const d = document.createElement("div");
+        d.id = "__fs_hold_aim";
+        d.style.cssText = [
+          "position:fixed",
+          `left:${Math.round(cx) - 14}px`,
+          `top:${Math.round(cy) - 14}px`,
+          "width:28px",
+          "height:28px",
+          "border:3px solid #ff0033",
+          "border-radius:50%",
+          "background:rgba(255,0,51,0.25)",
+          "z-index:2147483647",
+          "pointer-events:none",
+          "box-shadow:0 0 0 2px #fff"
+        ].join(";");
+        (document.documentElement || document.body).appendChild(d);
+        setTimeout(() => d.remove(), 8000);
+      },
+      args: [x, y]
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Re-read #px-captcha / Hold coords immediately before pressing (layout shifts). */
+async function remasureHoldPoint(tabId, preferredHold) {
+  try {
+    await injectBotClear(tabId);
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (ms) => {
+        const fn = window.__freshSessionLocateHold;
+        return typeof fn === "function" ? fn(ms) : { found: false };
+      },
+      args: [preferredHold]
+    });
+    return results?.[0]?.result || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Trusted press-and-hold via Chrome debugger (isTrusted mouse + touch).
+ * CDP coords must be main-frame viewport CSS pixels.
+ */
+async function trustedPressAndHold(tabId, x, y, holdMs) {
+  const hasDebugger =
+    typeof chrome !== "undefined" &&
+    chrome.debugger &&
+    typeof chrome.debugger.attach === "function";
+  if (!hasDebugger) {
+    // Safari Web Extensions: no CDP debugger — fall back to in-page synthetic hold
+    try {
+      await injectBotClear(tabId);
+      const results = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: async (ms, cx, cy) => {
+          const fn = window.__freshSessionClearBot;
+          if (typeof fn === "function") {
+            return fn({ memory: [], holdMs: ms });
+          }
+          // Last resort: elementFromPoint + pointer events
+          const el = document.elementFromPoint(cx, cy);
+          if (!el) return { ok: false, error: "no element at point" };
+          const end = Date.now() + Math.max(30000, Number(ms) || 90000);
+          el.dispatchEvent(
+            new PointerEvent("pointerdown", {
+              bubbles: true,
+              cancelable: true,
+              clientX: cx,
+              clientY: cy,
+              pointerId: 1,
+              pointerType: "mouse",
+              buttons: 1
+            })
+          );
+          while (Date.now() < end) {
+            el.dispatchEvent(
+              new PointerEvent("pointermove", {
+                bubbles: true,
+                cancelable: true,
+                clientX: cx + (Math.random() - 0.5),
+                clientY: cy + (Math.random() - 0.5),
+                pointerId: 1,
+                pointerType: "mouse",
+                buttons: 1
+              })
+            );
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          el.dispatchEvent(
+            new PointerEvent("pointerup", {
+              bubbles: true,
+              cancelable: true,
+              clientX: cx,
+              clientY: cy,
+              pointerId: 1,
+              pointerType: "mouse",
+              buttons: 0
+            })
+          );
+          return { ok: true, method: "synthetic-safari" };
+        },
+        args: [holdMs || 90000, Math.round(x), Math.round(y)]
+      });
+      const best = (results || []).map((r) => r?.result).find((r) => r?.ok);
+      return {
+        ok: !!best?.ok,
+        holdMs: Number(holdMs) || 90000,
+        method: "safari-synthetic",
+        error: best?.ok ? null : "Safari has no debugger; synthetic hold attempted"
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: String(err?.message || err),
+        method: "safari-synthetic"
+      };
+    }
+  }
+
+  const target = { tabId };
+  // HUMAN Press & Hold often needs ~35–45s; blank progress pill mid-hold is NOT cleared yet.
+  const maxMs = Math.max(45000, Number(holdMs) || 90000);
+  const minHoldBeforeClearCheck = Math.min(42000, Math.max(35000, Math.floor(maxMs * 0.45)));
+  let attachedHere = false;
+
+  const mouse = (params) =>
+    chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      pointerType: "mouse",
+      modifiers: 0,
+      ...params
+    });
+
+  const touch = (type, tx, ty) =>
+    chrome.debugger.sendCommand(target, "Input.dispatchTouchEvent", {
+      type,
+      touchPoints:
+        type === "touchEnd" || type === "touchCancel"
+          ? []
+          : [
+              {
+                x: Math.round(tx),
+                y: Math.round(ty),
+                id: 0,
+                force: 0.55,
+                radiusX: 3.5,
+                radiusY: 3.5
+              }
+            ]
+    });
+
+  try {
+    try {
+      await chrome.debugger.attach(target, "1.3");
+      attachedHere = true;
+    } catch (err) {
+      const msg = String(err?.message || err);
+      if (!/already attached/i.test(msg)) throw err;
+    }
+
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      await chrome.tabs.update(tabId, { active: true });
+      if (tab.windowId != null) {
+        await chrome.windows.update(tab.windowId, { focused: true });
+      }
+    } catch {
+      /* ignore */
+    }
+
+    // Fresh measure — page may have scrolled since locate
+    const fresh = await remasureHoldPoint(tabId, maxMs);
+    let cx = Math.round(Number(fresh?.found ? fresh.x : x));
+    let cy = Math.round(Number(fresh?.found ? fresh.y : y));
+    if (!Number.isFinite(cx) || !Number.isFinite(cy) || cx < 0 || cy < 0) {
+      return { ok: false, error: `bad coords (${x},${y})`, method: "debugger" };
+    }
+
+    await showHoldAim(tabId, cx, cy);
+    await chrome.storage.session.set({
+      lastRunAt: Date.now(),
+      lastRunOk: false,
+      lastRunError: `Aiming Hold @ (${cx},${cy}) via ${fresh?.via || "coords"} — press+touch…`
+    });
+    await sleep(200);
+
+    // Approach with mouse (hover path)
+    await mouse({ type: "mouseMoved", x: cx - 40, y: cy - 30, button: "none", buttons: 0 });
+    await sleep(70);
+    await mouse({ type: "mouseMoved", x: cx - 12, y: cy - 8, button: "none", buttons: 0 });
+    await sleep(60);
+    await mouse({ type: "mouseMoved", x: cx, y: cy, button: "none", buttons: 0 });
+    await sleep(100);
+
+    // Press: mouse + touch together (HUMAN often keys off touch/pointer)
+    let touchOk = true;
+    try {
+      await touch("touchStart", cx, cy);
+    } catch {
+      touchOk = false;
+    }
+    await mouse({
+      type: "mousePressed",
+      x: cx,
+      y: cy,
+      button: "left",
+      buttons: 1,
+      clickCount: 1
+    });
+
+    const started = Date.now();
+    const end = started + maxMs;
+    let lastPoll = 0;
+    let clearedEarly = false;
+
+    while (Date.now() < end) {
+      const jx = cx + (Math.random() - 0.5) * 1.2;
+      const jy = cy + (Math.random() - 0.5) * 1.2;
+      await mouse({
+        type: "mouseMoved",
+        x: Math.round(jx),
+        y: Math.round(jy),
+        button: "left",
+        buttons: 1
+      });
+      if (touchOk) {
+        try {
+          await touch("touchMove", jx, jy);
+        } catch {
+          touchOk = false;
+        }
+      }
+      await sleep(80);
+
+      const heldMs = Date.now() - started;
+      if (heldMs - lastPoll < 2000) continue;
+      lastPoll = heldMs;
+
+      await chrome.storage.session.set({
+        lastRunAt: Date.now(),
+        lastRunOk: false,
+        lastRunError: `Holding @ (${cx},${cy})… ${Math.round(heldMs / 1000)}s${touchOk ? " +touch" : ""}`
+      });
+
+      if (heldMs < minHoldBeforeClearCheck) continue;
+
+      let health;
+      try {
+        health = await inspectPageHealth(tabId);
+      } catch {
+        continue;
+      }
+
+      // Mid-hold the label often becomes a blank progress pill — that is NOT clear.
+      // Only release early when the challenge widget is truly gone (double-check).
+      if (!health.holdBtn && health.ok && health.reason !== "challenge") {
+        await sleep(1200);
+        let confirm;
+        try {
+          confirm = await inspectPageHealth(tabId);
+        } catch {
+          continue;
+        }
+        if (!confirm.holdBtn && confirm.ok && confirm.reason !== "challenge") {
+          clearedEarly = true;
+          await sleep(500);
+          break;
+        }
+      }
+    }
+
+    await mouse({
+      type: "mouseReleased",
+      x: cx,
+      y: cy,
+      button: "left",
+      buttons: 0,
+      clickCount: 1
+    });
+    if (touchOk) {
+      try {
+        await touch("touchEnd", cx, cy);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    return {
+      ok: true,
+      holdMs: Date.now() - started,
+      clearedEarly,
+      x: cx,
+      y: cy,
+      touch: touchOk,
+      via: fresh?.via || null,
+      method: "debugger-mouse-touch"
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err), method: "debugger" };
+  } finally {
+    if (attachedHere) {
+      try {
+        await chrome.debugger.detach(target);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+/**
+ * Locate Hold using main-frame viewport coords only (safe for CDP).
+ * Subframe-local coords are discarded — parent iframe rect is used instead.
+ */
+async function locateHoldForCdp(tabId, preferredHold) {
+  await injectBotClear(tabId);
+
+  // 1) Main frame locate (buttons + captcha iframes with correct viewport coords)
+  let mainLocate = null;
+  try {
+    const mainResults = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (ms) => {
+        const fn = window.__freshSessionLocateHold;
+        if (typeof fn !== "function") return { found: false, error: "locate missing" };
+        return fn(ms);
+      },
+      args: [preferredHold]
+    });
+    mainLocate = mainResults?.[0]?.result || null;
+  } catch (err) {
+    mainLocate = { found: false, error: String(err?.message || err) };
+  }
+
+  if (mainLocate?.found && mainLocate.x != null && !mainLocate.crossOriginFrame) {
+    return mainLocate;
+  }
+
+  // 2) Subframes: is Hold present inside an iframe? Then click the parent iframe box.
+  let subframeNeedsIframeClick = false;
+  try {
+    const frameResults = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: (ms) => {
+        let inFrame = false;
+        try {
+          inFrame = window !== window.top;
+        } catch {
+          inFrame = true;
+        }
+        if (!inFrame) return { inFrame: false, found: false };
+        const fn = window.__freshSessionLocateHold;
+        const hit = typeof fn === "function" ? fn(ms) : null;
+        const targets =
+          typeof window.__freshSessionFindHoldTargets === "function"
+            ? window.__freshSessionFindHoldTargets()
+            : [];
+        const text = (document.body?.innerText || "").slice(0, 2000);
+        const hasText = /press\s*(&|and)?\s*hold|hold to verify|keep holding/i.test(text);
+        return {
+          inFrame: true,
+          found: !!(hit?.found || targets?.length || hasText),
+          label: hit?.label || targets?.[0]?.label || null,
+          // Do NOT return x/y — they are iframe-local and wrong for CDP
+          reason: hit?.reason || null
+        };
+      },
+      args: [preferredHold]
+    });
+    subframeNeedsIframeClick = (frameResults || []).some((r) => r?.result?.found);
+  } catch {
+    /* ignore */
+  }
+
+  if (subframeNeedsIframeClick || mainLocate?.reason === "cross-origin-frame") {
+    try {
+      const iframeResults = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: (ms) => {
+          const fn = window.__freshSessionLocateHold;
+          // Force path: locateHold already prefers buttons; call iframe helper via full locate
+          // by temporarily having no buttons — use vendor/iframe branch from locate
+          if (typeof fn !== "function") return { found: false };
+          const r = fn(ms);
+          if (r?.found && (r.via === "iframe" || r.via === "vendor-root" || r.label === "captcha-iframe")) {
+            return r;
+          }
+          // Explicit iframe scan
+          const iframes = [...document.querySelectorAll("iframe")];
+          let best = null;
+          for (const f of iframes) {
+            const rect = f.getBoundingClientRect();
+            if (rect.width < 50 || rect.height < 40) continue;
+            const meta = `${f.src || ""} ${f.title || ""} ${f.id || ""} ${f.className || ""}`;
+            let score = /captcha|px-|human|hold|challenge/i.test(meta) ? 100 : 40;
+            if (rect.width * rect.height > (best?.area || 0)) {
+              const cx = rect.left + rect.width / 2;
+              best = {
+                found: true,
+                ok: true,
+                x: Math.round(cx),
+                y: Math.round(rect.top + rect.height * 0.58),
+                width: rect.width,
+                height: rect.height,
+                area: rect.width * rect.height,
+                score,
+                label: "captcha-iframe",
+                via: "iframe-forced",
+                holdMs: ms,
+                kind: "hold",
+                points: [
+                  { x: Math.round(cx), y: Math.round(rect.top + rect.height * 0.45) },
+                  { x: Math.round(cx), y: Math.round(rect.top + rect.height * 0.58) },
+                  { x: Math.round(cx), y: Math.round(rect.top + rect.height * 0.72) }
+                ]
+              };
+            }
+          }
+          return best || { found: false, reason: "no-iframe" };
+        },
+        args: [preferredHold]
+      });
+      const iframeLocate = iframeResults?.[0]?.result;
+      if (iframeLocate?.found) return iframeLocate;
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return mainLocate?.found ? mainLocate : { found: false, reason: mainLocate?.reason || "no-hold-button" };
+}
+
+/**
+ * Try to clear hold-to-verify / checkbox / verify buttons.
+ * Prefers trusted CDP press-and-hold for "Press & Hold" challenges.
+ */
+async function clearBotOnTab(tabId, host, { holdMs } = {}) {
+  if (!(await tabAlive(tabId))) {
+    return { ok: false, error: `No tab with id: ${tabId}`, cleared: false };
+  }
+  await injectBotClear(tabId);
+  const memory = await getBotClearMemory(host);
+  const preferredHold = holdMs || 90000;
+
+  const locate = await locateHoldForCdp(tabId, preferredHold);
+
+  let trusted = null;
+  if (locate?.found && locate.x != null && locate.y != null) {
+    await chrome.storage.session.set({
+      lastRunAt: Date.now(),
+      lastRunOk: false,
+      lastRunError: `Found "${locate.label || "Hold"}" via ${locate.via || "dom"} @ (${Math.round(locate.x)},${Math.round(locate.y)}) — pressing…`
+    });
+
+    const points = Array.isArray(locate.points) && locate.points.length
+      ? locate.points
+      : [
+          { x: locate.x, y: locate.y },
+          { x: locate.x, y: locate.y + Math.min(36, (locate.height || 80) * 0.12) },
+          { x: locate.x, y: locate.y - Math.min(24, (locate.height || 80) * 0.08) }
+        ];
+
+    for (let i = 0; i < points.length; i++) {
+      const pt = points[i];
+      trusted = await trustedPressAndHold(
+        tabId,
+        pt.x,
+        pt.y,
+        i === 0 ? preferredHold : Math.min(50000, preferredHold)
+      );
+
+      if (!trusted?.ok) {
+        await chrome.storage.session.set({
+          lastRunAt: Date.now(),
+          lastRunOk: false,
+          lastRunError: `Hold press failed: ${trusted?.error || "unknown"} @ (${pt.x},${pt.y})`
+        });
+        continue;
+      }
+
+      await sleep(1200);
+      const afterTrusted = await inspectPageHealth(tabId);
+      if (trusted.ok && !afterTrusted.holdBtn && (afterTrusted.ok || trusted.clearedEarly)) {
+        const strategy = {
+          kind: "hold",
+          selector: locate.selector,
+          holdMs: trusted.holdMs || preferredHold,
+          label: locate.label || "Press & Hold"
+        };
+        await rememberBotClear(host, strategy);
+        botHoldStrikes = Math.max(0, botHoldStrikes - 1);
+        await sleep(1500);
+        return {
+          ok: true,
+          cleared: true,
+          via: "trusted-hold",
+          strategy,
+          stillChallenged: !!afterTrusted.holdBtn,
+          health: afterTrusted,
+          waitMs: 1500,
+          trusted,
+          locate
+        };
+      }
+      if (!afterTrusted.holdBtn && afterTrusted.ok) break;
+    }
+  } else {
+    await chrome.storage.session.set({
+      lastRunAt: Date.now(),
+      lastRunOk: false,
+      lastRunError: `No Hold button coords found (${locate?.reason || "none"}) — cannot press`
+    });
+  }
+
+  // 3) Fallback: in-page synthetic clear (checkboxes / verify / JS hold)
+  let best = null;
+  const results = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    func: async (mem, ms) => {
+      const fn = window.__freshSessionClearBot;
+      if (typeof fn !== "function") return { ok: false, error: "clearBot missing" };
+      return fn({ memory: mem, holdMs: ms });
+    },
+    args: [memory, locate?.found ? 8000 : Math.min(preferredHold, 35000)]
+  });
+
+  for (const row of results || []) {
+    const r = row?.result;
+    if (!r) continue;
+    if (r.ok && (r.cleared || r.strategy)) {
+      best = r;
+      if (r.cleared) break;
+    }
+    if (!best) best = r;
+  }
+
+  // If synthetic left us challenged, retry trusted with CDP-safe coords only
+  if (!best?.cleared) {
+    const cdpLocate = locate?.found ? locate : await locateHoldForCdp(tabId, preferredHold);
+    if (cdpLocate?.found && cdpLocate.x != null && cdpLocate.y != null && !cdpLocate.crossOriginFrame) {
+      trusted = await trustedPressAndHold(
+        tabId,
+        cdpLocate.x,
+        cdpLocate.y,
+        cdpLocate.holdMs || preferredHold
+      );
+      await sleep(2000);
+      const health2 = await inspectPageHealth(tabId);
+      if (trusted.ok && (health2.ok || !health2.holdBtn)) {
+        const strategy = {
+          kind: "hold",
+          selector: cdpLocate.selector,
+          holdMs: trusted.holdMs || preferredHold,
+          label: cdpLocate.label || "Press & Hold"
+        };
+        await rememberBotClear(host, strategy);
+        botHoldStrikes = Math.max(0, botHoldStrikes - 1);
+        return {
+          ok: true,
+          cleared: true,
+          via: "trusted-hold-retry",
+          strategy,
+          stillChallenged: false,
+          health: health2,
+          waitMs: 2000,
+          trusted,
+          locate: cdpLocate
+        };
+      }
+    }
+  }
+
+  if (best?.strategy && best.cleared) {
+    await rememberBotClear(host, best.strategy);
+  }
+
+  const waitMs = best?.cleared
+    ? randBetween(2500, 5000)
+    : best?.strategy || locate?.found
+      ? randBetween(4000, 7000)
+      : 0;
+  if (waitMs) {
+    await chrome.storage.session.set({
+      lastRunAt: Date.now(),
+      lastRunOk: !!best?.cleared,
+      lastRunError: best?.cleared
+        ? `Bot cleared (${best.via}) — waited ${Math.round(waitMs / 1000)}s`
+        : `Bot clear attempted (${best?.via || (trusted?.ok ? "trusted-hold" : "none")}) — waiting ${Math.round(waitMs / 1000)}s`
+    });
+    await sleep(waitMs);
+  }
+
+  const health = await inspectPageHealth(tabId);
+  if (best?.cleared && health.ok) {
+    botHoldStrikes = Math.max(0, botHoldStrikes - 1);
+  }
+
+  return {
+    ok: !!(best?.cleared && health.ok),
+    cleared: !!best?.cleared,
+    via: best?.via || (trusted?.ok ? "trusted-hold" : null),
+    strategy: best?.strategy || (locate?.found ? locate : null),
+    stillChallenged: !health.ok,
+    health,
+    waitMs,
+    trusted,
+    locate
+  };
+}
+
+/**
+ * While auto-run is on: if Press & Hold / challenge is visible, clear it now.
+ * Does NOT pause the whole auto-run with a long cool-down.
+ */
+async function ensureNoHoldChallenge(tabId, host) {
+  if (!tabId || holdClearRunning) return { ok: true, skipped: true };
+
+  let needsClear = false;
+  try {
+    const health = await inspectPageHealth(tabId);
+    if (health.holdBtn || health.reason === "challenge") needsClear = true;
+  } catch {
+    /* ignore */
+  }
+
+  if (!needsClear) {
+    try {
+      const loc = await locateHoldForCdp(tabId, 90000);
+      if (loc?.found) needsClear = true;
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (!needsClear) return { ok: true, cleared: false };
+
+  holdClearRunning = true;
+  try {
+    await chrome.storage.session.set({
+      lastRunAt: Date.now(),
+      lastRunOk: false,
+      lastRunError: "Press & Hold hit — clearing while auto-run continues…"
+    });
+    const result = await clearBotOnTab(tabId, host, { holdMs: 90000 });
+    await chrome.storage.session.set({
+      lastRunAt: Date.now(),
+      lastRunOk: !!result.cleared,
+      lastRunError: result.cleared
+        ? `Press & Hold cleared (${result.via}) — auto-run continuing`
+        : `Press & Hold still up — will retry on next watch`
+    });
+    return result;
+  } finally {
+    holdClearRunning = false;
+  }
+}
+
+async function scheduleHoldWatch() {
+  try {
+    await chrome.alarms.create(HOLD_WATCH_ALARM, {
+      when: Date.now() + HOLD_WATCH_MS
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
+async function clearHoldWatch() {
+  try {
+    await chrome.alarms.clear(HOLD_WATCH_ALARM);
+  } catch {
+    /* ignore */
+  }
+}
+
+async function runHoldWatchTick() {
+  const settings = await getSettings();
+  if (!settings.autoRun) {
+    await clearHoldWatch();
+    return;
+  }
+  // Fill cycle owns: hold → clear → submit. Don't fight it with a parallel hold/refresh.
+  if (!tickRunning && !holdClearRunning) {
+    try {
+      const { tab, host } = await getTargetTab(settings.autoRunTabId);
+      if (tab?.id) {
+        await waitHoldClearThenReady(tab.id, host, { maxRounds: 1 });
+      }
+    } catch {
+      /* ignore watch errors */
+    }
+  }
+  // Keep watching while auto-run is on
+  if ((await getSettings()).autoRun) await scheduleHoldWatch();
+}
+
+async function setGeoSpoof(identity) {
+  const geoSpoof = {
+    latitude: identity?.latitude ?? 41.1176,
+    longitude: identity?.longitude ?? -73.4082,
+    city: identity?.city || "Norwalk",
+    state: identity?.state || "CT",
+    zip: identity?.zip || "06854",
+    updatedAt: Date.now()
+  };
+  await chrome.storage.session.set({ geoSpoof });
+  await chrome.storage.local.set({ geoSpoof });
+  return geoSpoof;
+}
+
+/** DevTools-grade override — same as Sensors → Location. Shows a debug banner. */
+async function attachDebuggerGeo(tabId, identity) {
+  const latitude = identity?.latitude ?? 41.1176;
+  const longitude = identity?.longitude ?? -73.4082;
+  const accuracy = 50;
+  const target = { tabId };
+  try {
+    try {
+      await chrome.debugger.attach(target, "1.3");
+    } catch (err) {
+      const msg = String(err?.message || err);
+      if (!/already attached/i.test(msg)) {
+        /* continue; may already be attached */
+      }
+    }
+    await chrome.debugger.sendCommand(target, "Emulation.setGeolocationOverride", {
+      latitude,
+      longitude,
+      accuracy
+    });
+    try {
+      await chrome.debugger.sendCommand(target, "Emulation.setTimezoneOverride", {
+        timezoneId: "America/New_York"
+      });
+    } catch {
+      /* ignore */
+    }
+    try {
+      await chrome.debugger.sendCommand(target, "Emulation.setLocaleOverride", {
+        locale: "en-US"
+      });
+    } catch {
+      /* ignore */
+    }
+    return {
+      ok: true,
+      latitude,
+      longitude,
+      city: identity?.city || "Norwalk",
+      method: "debugger"
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err), method: "debugger" };
+  }
+}
+
+async function detachDebuggerGeo(tabId) {
+  try {
+    await chrome.debugger.detach({ tabId });
+  } catch {
+    /* ignore */
+  }
+}
+
+async function injectGeo(tabId, identity) {
+  await setGeoSpoof(identity);
+  // Primary: Chrome debugger geolocation (reliable)
+  const dbg = await attachDebuggerGeo(tabId, identity);
+
+  const latitude = identity?.latitude ?? 41.1176;
+  const longitude = identity?.longitude ?? -73.4082;
+  const city = identity?.city || "Norwalk";
+
+  // Secondary: page-world patch (backup)
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      injectImmediately: true,
+      world: "MAIN",
+      func: (lat, lng, label, dbgOk) => {
+        const coords = {
+          latitude: lat,
+          longitude: lng,
+          altitude: null,
+          accuracy: 20,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null
+        };
+        const makePos = () => ({ coords: Object.assign({}, coords), timestamp: Date.now() });
+        const geo = {
+          getCurrentPosition(success, error) {
+            try {
+              if (typeof success === "function") setTimeout(() => success(makePos()), 0);
+            } catch (e) {
+              if (typeof error === "function") error({ code: 2, message: String(e) });
+            }
+          },
+          watchPosition(success, error) {
+            const id = Math.floor(Math.random() * 1e9);
+            try {
+              if (typeof success === "function") setTimeout(() => success(makePos()), 0);
+            } catch (e) {
+              if (typeof error === "function") error({ code: 2, message: String(e) });
+            }
+            return id;
+          },
+          clearWatch() {}
+        };
+        try {
+          Object.defineProperty(navigator, "geolocation", {
+            configurable: true,
+            enumerable: true,
+            get() {
+              return geo;
+            }
+          });
+        } catch {
+          try {
+            navigator.geolocation.getCurrentPosition = geo.getCurrentPosition.bind(geo);
+            navigator.geolocation.watchPosition = geo.watchPosition.bind(geo);
+            navigator.geolocation.clearWatch = geo.clearWatch.bind(geo);
+          } catch {
+            /* ignore */
+          }
+        }
+        window.__freshSessionGeo = {
+          latitude: lat,
+          longitude: lng,
+          city: label,
+          spoofed: true,
+          debugger: !!dbgOk
+        };
+      },
+      args: [latitude, longitude, city, !!dbg.ok]
+    });
+  } catch {
+    /* ignore */
+  }
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      injectImmediately: true,
+      files: ["geo-injector.js"]
+    });
+  } catch {
+    /* ignore */
+  }
+
+  return dbg;
+}
+
+async function applyLocationToPage(tabId, identity) {
+  await injectGeo(tabId, identity);
+  await injectFill(tabId);
+
+  // Change.org: click location, fill, wait, fill again (fields mount after click)
+  const run = async () => {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: (id) => {
+        if (typeof window.__freshSessionDoFill === "function") {
+          return window.__freshSessionDoFill(id);
+        }
+        return { ok: false };
+      },
+      args: [identity]
+    });
+  };
+
+  await run();
+  await sleep(900);
+  await injectFill(tabId);
+  await run();
+  await sleep(700);
+  const fill = await sendFill(tabId, identity);
+  // Full verify wait happens in fillSubmitResetTab (completeAddressVerification)
+  return { ...fill };
+}
+
+function waitForTabComplete(tabId, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    let finished = false;
+    const timer = setTimeout(async () => {
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      if (finished) return;
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab?.status === "complete") {
+          finished = true;
+          resolve();
+          return;
+        }
+      } catch {
+        /* ignore */
+      }
+      reject(new Error("Timed out waiting for page load"));
+    }, timeoutMs);
+
+    function done() {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve();
+    }
+
+    function onUpdated(id, info) {
+      if (id !== tabId) return;
+      if (info.status === "complete") done();
+    }
+
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs
+      .get(tabId)
+      .then((tab) => {
+        if (finished) return;
+        if (tab?.status === "complete") {
+          setTimeout(async () => {
+            if (finished) return;
+            try {
+              const t = await chrome.tabs.get(tabId);
+              if (t?.status === "complete") done();
+            } catch {
+              /* ignore */
+            }
+          }, 400);
+        }
+      })
+      .catch(() => {});
+  });
+}
+
+/** Soft reload often leaves Change.org / Cloudflare stuck; bypassCache = hard refresh. */
+async function hardRefreshTab(tabId, timeoutMs = 20000) {
+  await chrome.tabs.reload(tabId, { bypassCache: true });
+  await waitForTabComplete(tabId, timeoutMs);
+  await sleep(900);
+}
+
+function isPageStuckError(err) {
+  const m = String(err?.message || err || "");
+  return /Cannot access contents of the page|Extension context invalidated|The tab was closed|No tab with id|Frame with ID|Receiving end does not exist|Could not establish connection|filler missing|Could not fill page|Timed out waiting for page load|chrome-error|ERR_|Page crashed|Script failed|Cannot access a chrome|The extensions gallery cannot be scripted|502|503|504|Bad Gateway|Gateway Time|rate.?limit|Cloudflare/i.test(
+    m
+  );
+}
+
+async function inspectPageHealth(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const url = tab?.url || "";
+    if (
+      /^chrome-error:/i.test(url) ||
+      /^chrome:\/\//i.test(url) ||
+      url === "about:blank" ||
+      /net::ERR_/i.test(url)
+    ) {
+      return { ok: false, reason: "browser-error", detail: url };
+    }
+
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const title = (document.title || "").trim();
+        const text = (document.body?.innerText || "").slice(0, 2500);
+        const html = (document.documentElement?.innerHTML || "").slice(0, 4000);
+        const blob = `${title}\n${text}\n${html}`;
+        const gateway =
+          /\b502\b/.test(blob) ||
+          /\b503\b/.test(blob) ||
+          /\b504\b/.test(blob) ||
+          /Bad Gateway/i.test(blob) ||
+          /Gateway Time-?out/i.test(blob) ||
+          /Service Temporarily Unavailable/i.test(blob) ||
+          /Internal Server Error/i.test(blob) ||
+          /error code:\s*5\d\d/i.test(blob) ||
+          /cf-error|cloudflare/i.test(title) ||
+          (/Attention Required/i.test(title) && /cloudflare/i.test(blob));
+        const challenge =
+          /Just a moment/i.test(title) ||
+          /Checking your browser/i.test(blob) ||
+          /Enable JavaScript and cookies/i.test(blob) ||
+          /verify you are human/i.test(blob) ||
+          /are you a robot/i.test(blob) ||
+          /internet\s*bot/i.test(blob) ||
+          /just\s*checking/i.test(blob) ||
+          /prove\s+that\s+you('?re| are)\s+human/i.test(blob) ||
+          /captcha/i.test(blob) ||
+          /unusual activity/i.test(blob) ||
+          /rate.?limit/i.test(blob) ||
+          /too many (requests|attempts)/i.test(blob) ||
+          /access denied/i.test(blob) ||
+          /hold to verify/i.test(blob) ||
+          /hold to confirm/i.test(blob) ||
+          /press\s*(&|and)?\s*hold/i.test(blob) ||
+          /confirm you are\s*(a\s*)?human/i.test(blob) ||
+          /\bbold\s*hold\b/i.test(blob) ||
+          /before we continue/i.test(blob) ||
+          /(^|\n)\s*hold\s*(\n|$)/i.test(text);
+        // Also flag visible Hold / Press & Hold buttons in the DOM
+        let holdBtn = false;
+        try {
+          const nodes = [
+            ...document.querySelectorAll(
+              'button, [role="button"], a, div, span, label, #px-captcha, [class*="captcha"], [class*="human"], [id*="captcha"]'
+            )
+          ];
+          for (const el of nodes) {
+            const t = (el.getAttribute("aria-label") || el.textContent || "")
+              .replace(/\s+/g, " ")
+              .trim();
+            const style = window.getComputedStyle(el);
+            if (style.display === "none" || style.visibility === "hidden") continue;
+            const r = el.getBoundingClientRect();
+            if (r.width < 8 || r.height < 8) continue;
+            // Mid-hold: HUMAN replaces label with a blank progress pill — still challenged.
+            const busy =
+              el.getAttribute("aria-busy") === "true" ||
+              /progress|holding|loading|spinner/i.test(
+                `${el.className || ""} ${el.getAttribute("aria-label") || ""}`
+              );
+            const isHold =
+              (t && t.length <= 60 &&
+                (/press\s*(&|and)?\s*hold/i.test(t) ||
+                  /^(hold|holding|hold!|hold\.)$/i.test(t) ||
+                  /hold to verify|hold to confirm|bold hold/i.test(t))) ||
+              (busy && r.width >= 80 && r.height >= 28);
+            if (!isHold) continue;
+            holdBtn = true;
+            break;
+          }
+          if (!holdBtn) {
+            // HUMAN widget with no readable light-DOM text (incl. blank progress state)
+            const px = document.querySelector(
+              "#px-captcha, [id*='px-captcha'], [class*='px-captcha'], [class*='human-challenge']"
+            );
+            if (px) {
+              const r = px.getBoundingClientRect();
+              if (r.width >= 40 && r.height >= 30) holdBtn = true;
+            }
+          }
+          if (!holdBtn) {
+            // Blank pill overlay: large empty button/div while challenge copy is nearby
+            const challengeHint =
+              /press\s*(&|and)?\s*hold|hold to verify|confirm you are|before we continue|verify you are human|keep holding/i.test(
+                blob
+              );
+            if (challengeHint) {
+              for (const el of document.querySelectorAll(
+                'button, [role="button"], div[class*="btn"], div[class*="hold"]'
+              )) {
+                const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+                const r = el.getBoundingClientRect();
+                if (r.width < 120 || r.height < 36 || r.height > 120) continue;
+                if (t.length > 24) continue;
+                const style = window.getComputedStyle(el);
+                if (style.display === "none" || style.visibility === "hidden") continue;
+                holdBtn = true;
+                break;
+              }
+            }
+          }
+          if (!holdBtn) {
+            const challengeHint =
+              /press\s*(&|and)?\s*hold|hold to verify|confirm you are|before we continue|verify you are human/i.test(
+                blob
+              );
+            if (challengeHint) {
+              for (const f of document.querySelectorAll("iframe")) {
+                const meta = `${f.src || ""} ${f.title || ""} ${f.id || ""} ${f.className || ""}`;
+                if (!/captcha|px-|human|hold|challenge|perimeter/i.test(meta)) continue;
+                const r = f.getBoundingClientRect();
+                if (r.width >= 50 && r.height >= 40) {
+                  holdBtn = true;
+                  break;
+                }
+              }
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+        return {
+          readyState: document.readyState,
+          title,
+          gateway: !!gateway,
+          challenge: !!(challenge || holdBtn),
+          holdBtn: !!holdBtn
+        };
+      }
+    });
+    const info = results?.[0]?.result;
+    if (!info) return { ok: false, reason: "no-inject" };
+    if (info.gateway) return { ok: false, reason: "gateway", detail: info.title, holdBtn: !!info.holdBtn };
+    if (info.challenge) {
+      return {
+        ok: false,
+        reason: "challenge",
+        detail: info.title,
+        holdBtn: !!info.holdBtn
+      };
+    }
+    return { ok: true, detail: info.title, holdBtn: !!info.holdBtn };
+  } catch (err) {
+    return { ok: false, reason: "script-blocked", detail: String(err?.message || err) };
+  }
+}
+
+async function tabNeedsHardRefresh(tabId) {
+  const health = await inspectPageHealth(tabId);
+  return !health.ok;
+}
+
+async function recoverFromGateway(tabId, formUrl) {
+  const waitMs = GATEWAY_BACKOFF_MS[Math.min(gatewayStrikes, GATEWAY_BACKOFF_MS.length - 1)];
+  gatewayStrikes += 1;
+  await chrome.storage.session.set({
+    lastRunAt: Date.now(),
+    lastRunOk: false,
+    lastRunError: `502/gateway — waiting ${Math.round(waitMs / 1000)}s then hard refresh`
+  });
+  await sleep(waitMs);
+  try {
+    if (formUrl) {
+      await chrome.tabs.update(tabId, { url: formUrl });
+      await waitForTabComplete(tabId, 25000);
+      await sleep(1200);
+    } else {
+      await hardRefreshTab(tabId, 25000);
+    }
+  } catch {
+    await hardRefreshTab(tabId, 25000);
+  }
+  const health = await inspectPageHealth(tabId);
+  if (health.ok) {
+    gatewayStrikes = Math.max(0, gatewayStrikes - 1);
+  }
+  return health;
+}
+
+/**
+ * Press & Hold / HUMAN challenge — never hard-refresh the page for these.
+ * Refreshing mid-hold wipes the widget and undoes the hold.
+ */
+function isHoldChallengeHealth(health) {
+  if (!health) return false;
+  if (health.holdBtn) return true;
+  const detail = String(health.detail || "");
+  return (
+    health.reason === "challenge" &&
+    /hold|press\s*(&|and)?\s*hold|human|captcha|verify you are|px-captcha|before we continue/i.test(
+      detail
+    )
+  );
+}
+
+async function awaitHoldClearIdle() {
+  let n = 0;
+  while (holdClearRunning && n < 120) {
+    await sleep(500);
+    n += 1;
+  }
+}
+
+/**
+ * Hold the Press & Hold button until the challenge is gone.
+ * Does NOT navigate, wipe, or hard-refresh.
+ */
+async function waitHoldClearThenReady(tabId, host, { maxRounds = 3 } = {}) {
+  if (!tabId) return { ok: true, skipped: true };
+
+  for (let round = 0; round < maxRounds; round++) {
+    await awaitHoldClearIdle();
+
+    let health;
+    try {
+      health = await inspectPageHealth(tabId);
+    } catch {
+      return { ok: false, reason: "health-check-failed" };
+    }
+
+    if (health.ok && !health.holdBtn) {
+      return { ok: true, cleared: round > 0, health };
+    }
+
+    // Real gateway (502) — caller handles; don't refresh here
+    if (health.reason === "gateway" && !health.holdBtn) {
+      return { ok: false, reason: "gateway", health };
+    }
+
+    const needsHold =
+      health.holdBtn ||
+      health.reason === "challenge" ||
+      isHoldChallengeHealth(health);
+
+    if (!needsHold) {
+      return { ok: !!health.ok, reason: health.reason, health };
+    }
+
+    await chrome.storage.session.set({
+      lastRunAt: Date.now(),
+      lastRunOk: false,
+      lastRunError: `Press & Hold — holding until clear (round ${round + 1}/${maxRounds}), then submit…`
+    });
+
+    if (!(await tabAlive(tabId))) {
+      return { ok: false, reason: "no-tab" };
+    }
+
+    let result;
+    try {
+      result = await clearBotOnTab(tabId, host, { holdMs: 90000 });
+    } catch (err) {
+      if (isNoTabError(err)) return { ok: false, reason: "no-tab" };
+      throw err;
+    }
+    await sleep(2000);
+
+    const after = await inspectPageHealth(tabId);
+    if (!after.holdBtn && (after.ok || result.cleared)) {
+      resetHoldDeadEndStrikes();
+      await chrome.storage.session.set({
+        lastRunAt: Date.now(),
+        lastRunOk: true,
+        lastRunError: `Press & Hold cleared (${result.via || "hold"}) — submitting next`
+      });
+      return { ok: true, cleared: true, via: result.via, health: after };
+    }
+  }
+
+  return { ok: false, reason: "hold-uncleared" };
+}
+
+/** If the page is dead / unscriptable / 502, hard refresh (or navigate to formUrl). */
+async function recoverPageIfNeeded(tabId, formUrl) {
+  const health = await inspectPageHealth(tabId);
+  if (health.ok) {
+    gatewayStrikes = 0;
+    return { recovered: false };
+  }
+
+  // Never hard-refresh / navigate away during Press & Hold — that clears the widget mid-hold
+  if (isHoldChallengeHealth(health) || health.holdBtn) {
+    let host = null;
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      host = hostFromUrl(tab?.url || "");
+    } catch {
+      /* ignore */
+    }
+    const cleared = await waitHoldClearThenReady(tabId, host, { maxRounds: 2 });
+    if (cleared.ok) {
+      return { recovered: true, reason: "bot-cleared", via: cleared.via };
+    }
+    return { recovered: false, reason: "hold-pending" };
+  }
+
+  if (health.reason === "gateway" || health.reason === "challenge") {
+    // Non-hold challenge (e.g. Cloudflare interstitial) — try soft clear once, else gateway recover
+    if (health.reason === "challenge") {
+      let host = null;
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        host = hostFromUrl(tab?.url || "");
+      } catch {
+        /* ignore */
+      }
+      const cleared = await clearBotOnTab(tabId, host, { holdMs: 90000 });
+      if (cleared.ok) {
+        return { recovered: true, reason: "bot-cleared", via: cleared.via };
+      }
+      // Still challenged but looks like Hold — do not refresh
+      if (cleared.locate?.found || /hold/i.test(String(health.detail || ""))) {
+        return { recovered: false, reason: "hold-pending" };
+      }
+    }
+    const after = await recoverFromGateway(tabId, formUrl);
+    if (!after.ok) {
+      throw new Error(
+        after.reason === "gateway"
+          ? "502 Bad Gateway — Change.org is overloaded. Slowing down."
+          : "Cloudflare challenge page — hard refresh and wait, or solve it once."
+      );
+    }
+    return { recovered: true, reason: health.reason };
+  }
+
+  try {
+    if (formUrl) {
+      await chrome.tabs.update(tabId, { url: formUrl });
+      await waitForTabComplete(tabId, 20000);
+      await sleep(900);
+    } else {
+      await hardRefreshTab(tabId);
+    }
+  } catch {
+    await hardRefreshTab(tabId);
+  }
+  const again = await inspectPageHealth(tabId);
+  if (!again.ok) {
+    if (again.reason === "gateway" || again.reason === "challenge") {
+      const after = await recoverFromGateway(tabId, formUrl);
+      if (!after.ok) {
+        throw new Error("502 Bad Gateway — Change.org is overloaded. Slowing down.");
+      }
+      return { recovered: true, reason: "gateway" };
+    }
+    throw new Error("Page still broken after hard refresh — open the form and try again.");
+  }
+  return { recovered: true, reason: health.reason };
+}
+
+async function withHardRefreshRetry(tabId, formUrl, fn) {
+  try {
+    await recoverPageIfNeeded(tabId, formUrl);
+    return await fn();
+  } catch (err) {
+    if (!isPageStuckError(err)) throw err;
+    try {
+      if (/502|Bad Gateway|gateway|overloaded/i.test(String(err?.message || err)) &&
+          !/hold|press\s*(&|and)?\s*hold/i.test(String(err?.message || err))) {
+        await recoverFromGateway(tabId, formUrl);
+      } else if (/hold|press\s*(&|and)?\s*hold/i.test(String(err?.message || err))) {
+        // Don't refresh — hold must finish on this page
+        let host = null;
+        try {
+          const tab = await chrome.tabs.get(tabId);
+          host = hostFromUrl(tab?.url || "");
+        } catch {
+          /* ignore */
+        }
+        await waitHoldClearThenReady(tabId, host, { maxRounds: 2 });
+      } else if (formUrl) {
+        await chrome.tabs.update(tabId, { url: formUrl });
+        await waitForTabComplete(tabId, 20000);
+        await sleep(900);
+      } else {
+        await hardRefreshTab(tabId);
+      }
+    } catch {
+      await hardRefreshTab(tabId);
+    }
+    await recoverPageIfNeeded(tabId, formUrl);
+    return await fn();
+  }
+}
+
+async function sendFill(tabId, identity, attempts = 8) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      await injectFill(tabId);
+      const results = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: (id) => {
+          if (typeof window.__freshSessionDoFill === "function") {
+            return window.__freshSessionDoFill(id);
+          }
+          return { ok: false, total: 0, error: "filler missing" };
+        },
+        args: [identity]
+      });
+
+      const merged = {
+        ok: true,
+        filled: {
+          firstName: 0,
+          lastName: 0,
+          email: 0,
+          city: 0,
+          state: 0,
+          zip: 0,
+          cityStateZip: 0
+        },
+        total: 0,
+        frames: 0,
+        matched: []
+      };
+      for (const r of results || []) {
+        const v = r?.result;
+        if (!v || !v.ok) continue;
+        merged.frames += 1;
+        merged.total += v.total || 0;
+        if (v.filled) {
+          for (const k of Object.keys(merged.filled)) {
+            merged.filled[k] += v.filled[k] || 0;
+          }
+        }
+        if (Array.isArray(v.matched)) merged.matched.push(...v.matched);
+      }
+      return merged;
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+  throw lastErr || new Error("Could not fill page");
+}
+
+async function runInTab(tabId, fnName, attempts = 6) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      await injectFill(tabId);
+      const results = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: (name) => {
+          const fn = window[name];
+          if (typeof fn === "function") return fn();
+          return { ok: false, error: name + " missing" };
+        },
+        args: [fnName]
+      });
+      const hit = (results || []).map((r) => r.result).find((v) => v && v.ok);
+      if (hit) return hit;
+      lastErr = new Error((results || [])[0]?.result?.error || "action failed");
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  return { ok: false, error: String(lastErr?.message || lastErr || "action failed") };
+}
+
+async function locateInMainFrame(tabId, fnName) {
+  await injectFill(tabId);
+  const results = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: false },
+    world: "ISOLATED",
+    func: (name) => {
+      const fn = window[name];
+      if (typeof fn === "function") return fn();
+      return { ok: false, error: name + " missing" };
+    },
+    args: [fnName]
+  });
+  return (results || []).map((r) => r?.result).find((r) => r && r.ok && r.x != null) || null;
+}
+
+/** True when Change.org guest sign widget still shows yellow Continue (name/email step). */
+async function pageHasSignFormContinue(tabId) {
+  try {
+    const loc = await locateInMainFrame(tabId, "__freshSessionLocateSignFormContinue");
+    return !!(loc && loc.ok);
+  } catch {
+    return false;
+  }
+}
+
+/** CDP-click Change.org guest "Continue" after name/email fill. */
+async function trustedClickSignFormContinue(tabId) {
+  try {
+    let last = null;
+    for (let i = 0; i < 4; i++) {
+      // Prefer pure CDP find (most reliable on Change.org React)
+      last = await cdpClickButtonByLabel(tabId, "^\\s*continue\\s*$");
+      await sleep(900);
+      if (!(await pageHasSignFormContinue(tabId))) {
+        return { ok: true, ...(last || {}), method: "cdp-sign-continue", clicks: i + 1 };
+      }
+      // Fallback: content-script locator coords
+      const loc = await locateInMainFrame(tabId, "__freshSessionLocateSignFormContinue");
+      if (loc) {
+        last = await trustedClickAt(tabId, loc.x, loc.y);
+        await sleep(800);
+        if (!(await pageHasSignFormContinue(tabId))) {
+          return {
+            ok: true,
+            text: loc.text,
+            x: loc.x,
+            y: loc.y,
+            method: "cdp-sign-continue-fallback",
+            clicks: i + 1
+          };
+        }
+      }
+    }
+    return {
+      ok: false,
+      ...(last || {}),
+      method: "cdp-sign-continue",
+      error: "Continue still on screen after retries"
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err), method: "cdp-sign-continue" };
+  }
+}
+
+/** Locate Sign Petition / Submit / Continue and CDP-click it (React ignores JS .click()). */
+async function trustedClickSubmit(tabId) {
+  try {
+    // Prefer guest Continue when that's the visible CTA
+    if (await pageHasSignFormContinue(tabId)) {
+      return trustedClickSignFormContinue(tabId);
+    }
+    // Direct label find is most reliable on Change.org verify → Sign
+    const byLabel = await cdpClickButtonByLabel(tabId, "^sign(\\s+this)?\\s+petition$");
+    if (byLabel?.ok) {
+      await sleep(400);
+      return { ...byLabel, method: "cdp-sign-label" };
+    }
+    const loc = await locateInMainFrame(tabId, "__freshSessionLocateSubmit");
+    if (!loc) {
+      return runInTab(tabId, "__freshSessionDoSubmit");
+    }
+    const click = await trustedClickAt(tabId, loc.x, loc.y);
+    await sleep(500);
+    if (click.ok) {
+      await sleep(200);
+      await trustedClickAt(tabId, loc.x, loc.y);
+    }
+    return {
+      ok: !!click.ok,
+      text: loc.text,
+      x: loc.x,
+      y: loc.y,
+      method: "cdp-submit",
+      click
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err), method: "cdp-submit" };
+  }
+}
+
+/** True when the "Verify your address" UI is on the page. */
+async function pageHasVerifyAddress(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      world: "ISOLATED",
+      func: () => {
+        const text = document.body?.innerText || "";
+        if (/verify your address/i.test(text)) return true;
+        const nodes = document.querySelectorAll("h1, h2, h3, h4, [role='heading']");
+        return [...nodes].some((el) => /^verify your address$/i.test((el.textContent || "").trim()));
+      }
+    });
+    return (results || []).some((r) => r?.result === true);
+  } catch {
+    return false;
+  }
+}
+
+/** Wait until verify modal shows (or timeout). */
+async function waitForVerifyAddressModal(tabId, timeoutMs = VERIFY_APPEAR_MS) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await pageHasVerifyAddress(tabId)) {
+      return { ok: true, waitedMs: Date.now() - start };
+    }
+    await sleep(VERIFY_POLL_MS);
+  }
+  return { ok: false, waitedMs: Date.now() - start, reason: "verify-modal-timeout" };
+}
+
+async function ensureDebuggerAttached(tabId) {
+  const target = { tabId };
+  let attachedHere = false;
+  try {
+    await chrome.debugger.attach(target, "1.3");
+    attachedHere = true;
+  } catch (err) {
+    if (!/already attached/i.test(String(err?.message || err))) throw err;
+  }
+  return { target, attachedHere };
+}
+
+/** Find a button by exact/near label entirely in the page via CDP (avoids iframe/coord drift). */
+async function cdpFindButtonCenter(tabId, labelRegexSource) {
+  const { target, attachedHere } = await ensureDebuggerAttached(tabId);
+  try {
+    const evalResult = await chrome.debugger.sendCommand(target, "Runtime.evaluate", {
+      expression: `(() => {
+        const re = new RegExp(${JSON.stringify(labelRegexSource)}, "i");
+        const nodes = [...document.querySelectorAll("button, [role='button'], input[type='submit'], a")];
+        const hits = [];
+        for (const el of nodes) {
+          const text = ((el.textContent || "") + " " + (el.value || "") + " " + (el.getAttribute("aria-label") || ""))
+            .replace(/\\s+/g, " ")
+            .trim();
+          if (!re.test(text)) continue;
+          if (/continue with|sign in|log in|google|facebook|apple|cancel|back/i.test(text)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 20 || r.height < 12) continue;
+          const style = getComputedStyle(el);
+          if (style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none") continue;
+          el.scrollIntoView({ block: "center", inline: "nearest" });
+          const r2 = el.getBoundingClientRect();
+          hits.push({
+            text: text.slice(0, 60),
+            x: Math.round(r2.left + r2.width / 2),
+            y: Math.round(r2.top + r2.height / 2),
+            disabled: !!(el.disabled || el.getAttribute("aria-disabled") === "true"),
+            w: Math.round(r2.width),
+            h: Math.round(r2.height)
+          });
+        }
+        // Prefer Sign petition (verify step) / exact Continue, then shortest label
+        hits.sort((a, b) => {
+          const rank = (t) =>
+            /sign(\s+this)?\s+petition/i.test(t) ? 0 : /^continue$/i.test(t) ? 1 : 2;
+          const ar = rank(a.text);
+          const br = rank(b.text);
+          if (ar !== br) return ar - br;
+          return a.text.length - b.text.length;
+        });
+        return hits[0] || null;
+      })()`,
+      returnByValue: true
+    });
+    return {
+      hit: evalResult?.result?.value || null,
+      target,
+      attachedHere
+    };
+  } catch (err) {
+    if (attachedHere) {
+      try {
+        await chrome.debugger.detach(target);
+      } catch {
+        /* ignore */
+      }
+    }
+    throw err;
+  }
+}
+
+/** Single trusted CDP click at viewport CSS coords (React ignores synthetic clicks). */
+async function trustedClickAt(tabId, x, y, { keepAttached = false } = {}) {
+  const hasDebugger =
+    typeof chrome !== "undefined" &&
+    chrome.debugger &&
+    typeof chrome.debugger.attach === "function";
+  if (!hasDebugger || x == null || y == null) {
+    return { ok: false, error: "no-debugger-or-coords" };
+  }
+  const cx = Math.round(Number(x));
+  const cy = Math.round(Number(y));
+  let attachedHere = false;
+  let target = { tabId };
+  try {
+    const att = await ensureDebuggerAttached(tabId);
+    target = att.target;
+    attachedHere = att.attachedHere;
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      await chrome.tabs.update(tabId, { active: true });
+      if (tab.windowId != null) {
+        await chrome.windows.update(tab.windowId, { focused: true });
+      }
+    } catch {
+      /* ignore focus */
+    }
+    await sleep(80);
+    const mouse = (params) =>
+      chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+        pointerType: "mouse",
+        modifiers: 0,
+        ...params
+      });
+    await mouse({ type: "mouseMoved", x: cx, y: cy, button: "none", buttons: 0 });
+    await sleep(30);
+    await mouse({
+      type: "mousePressed",
+      x: cx,
+      y: cy,
+      button: "left",
+      buttons: 1,
+      clickCount: 1
+    });
+    await sleep(50);
+    await mouse({
+      type: "mouseReleased",
+      x: cx,
+      y: cy,
+      button: "left",
+      buttons: 0,
+      clickCount: 1
+    });
+    return { ok: true, x: cx, y: cy, method: "cdp-click" };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err), method: "cdp-click" };
+  } finally {
+    if (attachedHere && !keepAttached) {
+      try {
+        await chrome.debugger.detach(target);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+/** Find Continue via CDP in-page query, then trusted-click it. */
+async function cdpClickButtonByLabel(tabId, labelRegexSource) {
+  try {
+    const found = await cdpFindButtonCenter(tabId, labelRegexSource);
+    if (!found.hit) {
+      if (found.attachedHere) {
+        try {
+          await chrome.debugger.detach(found.target);
+        } catch {
+          /* ignore */
+        }
+      }
+      return { ok: false, error: "button-not-found", label: labelRegexSource };
+    }
+    const click = await trustedClickAt(tabId, found.hit.x, found.hit.y);
+    return {
+      ok: !!click.ok,
+      text: found.hit.text,
+      x: found.hit.x,
+      y: found.hit.y,
+      disabled: found.hit.disabled,
+      method: "cdp-find-click",
+      click
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err), method: "cdp-find-click" };
+  }
+}
+
+async function locateAndTrustedClickContinue(tabId) {
+  try {
+    await injectFill(tabId);
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: false },
+      world: "ISOLATED",
+      func: async () => {
+        if (typeof window.__freshSessionLocateVerifyContinue === "function") {
+          return await window.__freshSessionLocateVerifyContinue();
+        }
+        return { ok: false, error: "locateVerifyContinue missing" };
+      }
+    });
+    const loc = (results || []).map((r) => r?.result).find((r) => r && r.ok && r.x != null);
+    if (!loc) return { ok: false, error: "continue-not-found", results: (results || []).map((r) => r?.result) };
+    const click = await trustedClickAt(tabId, loc.x, loc.y);
+    await sleep(700);
+    const still = await pageHasVerifyAddress(tabId);
+    return {
+      ok: click.ok && !still,
+      text: loc.text,
+      x: loc.x,
+      y: loc.y,
+      click,
+      stillVerify: still
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+/** Drive "Verify your address" Places autocomplete (type + pick suggestion). */
+async function runVerifyAddress(tabId, identity, attempts = 4) {
+  let last = { ok: false, skipped: true };
+  for (let i = 0; i < attempts; i++) {
+    try {
+      await injectFill(tabId);
+      const results = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        world: "ISOLATED",
+        func: async (id) => {
+          if (typeof window.__freshSessionDoVerifyAddress === "function") {
+            return await window.__freshSessionDoVerifyAddress(id);
+          }
+          return { ok: false, error: "verifyAddress missing" };
+        },
+        args: [identity]
+      });
+      const resultsList = (results || []).map((r) => r.result).filter(Boolean);
+      let picked = resultsList.find((v) => v && v.picked) || null;
+      const skipped = resultsList.find((v) => v.ok && v.skipped);
+
+      // CDP-click the Places suggestion first (synthetic pick often ignored)
+      const sug = picked?.suggestion;
+      if (sug && sug.x != null && sug.y != null) {
+        await trustedClickAt(tabId, sug.x, sug.y);
+        await sleep(700);
+      }
+
+      // CDP-click Sign petition / Continue using returned coords, then locator fallback
+      if (picked || (await pageHasVerifyAddress(tabId))) {
+        const contPts = [picked?.continue, picked?.continueAlt].filter((c) => c && c.x != null);
+        for (const c of contPts) {
+          await trustedClickAt(tabId, c.x, c.y);
+          await sleep(700);
+          if (!(await pageHasVerifyAddress(tabId))) {
+            return {
+              ok: true,
+              picked: picked?.picked || true,
+              continue: { ok: true, text: c.text, method: "cdp-coords" }
+            };
+          }
+        }
+
+        await sleep(400);
+        let trusted = await locateAndTrustedClickContinue(tabId);
+        if (!trusted.ok && (await pageHasVerifyAddress(tabId))) {
+          await sleep(500);
+          // Change.org verify step often labels the CTA "Sign petition"
+          trusted = await cdpClickButtonByLabel(
+            tabId,
+            String.raw`sign(\s+this)?\s+petition|^\s*continue\s*$|continue to`
+          );
+          if (trusted.ok) {
+            await sleep(800);
+            if (!(await pageHasVerifyAddress(tabId))) {
+              return {
+                ok: true,
+                picked: picked?.picked || true,
+                continue: { ok: true, text: trusted.text, method: "cdp-sign-petition" },
+                trustedContinue: trusted
+              };
+            }
+          }
+          await sleep(400);
+          trusted = await locateAndTrustedClickContinue(tabId);
+        }
+        if (trusted.ok || !(await pageHasVerifyAddress(tabId))) {
+          return {
+            ok: true,
+            picked: picked?.picked || true,
+            continue: { ok: true, text: trusted.text, method: "cdp" },
+            trustedContinue: trusted
+          };
+        }
+        last = {
+          ...(picked || {}),
+          ok: false,
+          error: "Sign/Continue CDP click did not advance",
+          trustedContinue: trusted
+        };
+      }
+
+      if (picked?.ok && !(await pageHasVerifyAddress(tabId))) return picked;
+      if (skipped && !(await pageHasVerifyAddress(tabId))) return skipped;
+      if (skipped) last = { ok: false, skipped: false, reason: "modal-still-open", ...skipped };
+      else last = resultsList.find((v) => v && !v.skipped) || resultsList[0] || last;
+    } catch (err) {
+      last = { ok: false, error: String(err?.message || err) };
+    }
+    await sleep(900);
+  }
+  return last;
+}
+
+/**
+ * Wait for verify modal if it appears, complete Places pick, retry until done.
+ * Does not navigate/wipe — caller must finish this before home refresh.
+ */
+async function completeAddressVerification(tabId, identity) {
+  // Modal often mounts a beat after fill / first submit click
+  const appeared = await waitForVerifyAddressModal(tabId, VERIFY_APPEAR_MS);
+  if (!appeared.ok) {
+    // One more quick check — maybe already cleared or not required
+    const quick = await runVerifyAddress(tabId, identity, 1);
+    if (quick?.ok && (quick.picked || quick.skipped)) return quick;
+    return { ok: true, skipped: true, reason: "no-verify-modal", waitedMs: appeared.waitedMs };
+  }
+
+  await sleep(600);
+  let last = { ok: false };
+  for (let round = 0; round < 6; round++) {
+    last = await runVerifyAddress(tabId, identity, 3);
+    const continued = !!(last?.continue?.ok || last?.picked);
+    if (last?.ok && continued) {
+      await sleep(1000);
+      // Confirm modal is gone (Continue actually advanced)
+      if (!(await pageHasVerifyAddress(tabId))) return last;
+      // Modal still up — Continue didn't stick; try again
+      await sleep(700);
+      continue;
+    }
+    if (last?.ok && last.skipped && !(await pageHasVerifyAddress(tabId))) return last;
+    await sleep(1200);
+  }
+  // Still on verify page = failure (don't wipe)
+  if (await pageHasVerifyAddress(tabId)) {
+    return {
+      ok: false,
+      error: "Continue not advancing past address verify",
+      ...(last || {})
+    };
+  }
+  return last;
+}
+
+async function sleep(ms) {
+  await new Promise((r) => setTimeout(r, ms));
+}
+
+function randBetween(min, max) {
+  return Math.floor(min + Math.random() * (max - min + 1));
+}
+
+function isBotSignal(text) {
+  return /bot|captcha|challenge|rate.?limit|too many|unusual activity|access denied|blocked|verify you are human|are you a robot|just a moment|checking your browser|cf-challenge|attention required/i.test(
+    String(text || "")
+  );
+}
+
+async function getBotHold() {
+  const { botHoldUntil, botHoldReason } = await chrome.storage.session.get([
+    "botHoldUntil",
+    "botHoldReason"
+  ]);
+  const until = Number(botHoldUntil) || 0;
+  const remaining = Math.max(0, until - Date.now());
+  return {
+    active: remaining > 0,
+    until,
+    remaining,
+    reason: botHoldReason || null
+  };
+}
+
+async function startBotHold(reason, ms) {
+  const holdMs = Math.max(5000, Number(ms) || BOT_HOLD_MS[0]);
+  const until = Date.now() + holdMs;
+  await chrome.storage.session.set({
+    botHoldUntil: until,
+    botHoldReason: reason || "Bot hold",
+    lastRunAt: Date.now(),
+    lastRunOk: false,
+    lastRunError: `${reason || "Bot hold"} — paused ${Math.round(holdMs / 1000)}s`
+  });
+  return { until, holdMs, reason };
+}
+
+async function clearBotHold() {
+  botHoldStrikes = 0;
+  await chrome.storage.session.set({
+    botHoldUntil: 0,
+    botHoldReason: null
+  });
+}
+
+async function escalateBotHold(reason) {
+  const ms = BOT_HOLD_MS[Math.min(botHoldStrikes, BOT_HOLD_MS.length - 1)];
+  botHoldStrikes += 1;
+  return startBotHold(reason, ms);
+}
+
+/**
+ * Full loop: fill Norwalk CT location → Submit → wipe/scrap → open original form link.
+ */
+async function fillSubmitResetTab(
+  tab,
+  host,
+  origin,
+  exclude,
+  preferredFormUrl,
+  { forcedIdentity = null } = {}
+) {
+  if (!tab?.id || !origin) {
+    return { ok: false, error: "Open a normal http(s) page first." };
+  }
+
+  try {
+    // Remember the original form link (not the thank-you page).
+    let formUrl =
+      normalizeFormUrl(preferredFormUrl) ||
+      normalizeFormUrl((await getSettings()).formUrl) ||
+      null;
+    if (!formUrl && tab.url && !isThankYouUrl(tab.url)) {
+      formUrl = normalizeFormUrl(tab.url);
+      await chrome.storage.sync.set({ formUrl });
+    }
+    if (!formUrl) {
+      formUrl = normalizeFormUrl(tab.url);
+    }
+
+    // If we're already on a thank-you page, jump back to the form first.
+    if (formUrl && isThankYouUrl(tab.url)) {
+      await chrome.tabs.update(tab.id, { url: formUrl });
+      await waitForTabComplete(tab.id);
+      await sleep(700);
+    }
+
+    await recoverPageIfNeeded(tab.id, formUrl);
+
+    // 1) Spoof geo + fill location
+    const runCountBefore = await getRunCount();
+    const identity = forcedIdentity || (await generateIdentity(runCountBefore));
+    if (forcedIdentity && !identity.comment) {
+      try {
+        identity.comment = await pickSupportComment();
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const fillResult = await withHardRefreshRetry(tab.id, formUrl, () =>
+      applyLocationToPage(tab.id, identity)
+    );
+    await sleep(800);
+
+    // 1a) Change.org guest: yellow Continue under name/email (must click before address/sign)
+    let guestContinue = null;
+    if (await pageHasSignFormContinue(tab.id)) {
+      guestContinue = await trustedClickSignFormContinue(tab.id);
+      await sleep(1000);
+      if (!guestContinue.ok && (await pageHasSignFormContinue(tab.id))) {
+        await chrome.storage.session.set({
+          lastRunAt: Date.now(),
+          lastRunOk: false,
+          lastRunError: "Sign-form Continue not advancing — NOT wiping"
+        });
+        return {
+          ok: false,
+          error: "Change.org Continue (after name/email) did not advance",
+          continueBlocked: true,
+          identity,
+          fill: fillResult,
+          guestContinue,
+          host
+        };
+      }
+    }
+
+    // 1b) Address verify modal (Places) — only if it appeared; do NOT wipe until done
+    let verifyResult = { ok: true, skipped: true, reason: "not-checked-yet" };
+    if (await pageHasVerifyAddress(tab.id)) {
+      verifyResult = await completeAddressVerification(tab.id, identity);
+      if (verifyResult && verifyResult.ok === false && !verifyResult.skipped) {
+        await chrome.storage.session.set({
+          lastRunAt: Date.now(),
+          lastRunOk: false,
+          lastRunError: `Address verify failed — NOT wiping. ${verifyResult.error || verifyResult.reason || ""}`.trim()
+        });
+        return {
+          ok: false,
+          error: "Address verification incomplete — not wiping/refreshing yet",
+          verifyBlocked: true,
+          identity,
+          fill: fillResult,
+          guestContinue,
+          verify: verifyResult,
+          host
+        };
+      }
+      await sleep(500);
+    } else {
+      // Short wait in case verify mounts after Continue
+      await sleep(1200);
+      if (await pageHasVerifyAddress(tab.id)) {
+        verifyResult = await completeAddressVerification(tab.id, identity);
+      } else {
+        verifyResult = { ok: true, skipped: true, reason: "no-verify-modal" };
+      }
+    }
+
+    // 2) Hold until challenge is clear — then submit (never wipe/refresh mid-hold)
+    const preHold = await waitHoldClearThenReady(tab.id, host, { maxRounds: 2 });
+    if (!preHold.ok && preHold.reason === "hold-uncleared") {
+      const restarted = await noteHoldDeadEnd(
+        "Press & Hold still up — NOT wiping. Will retry hold → submit."
+      );
+      return {
+        ok: false,
+        error: restarted
+          ? "Press & Hold dead end — requesting Chrome restart"
+          : "Press & Hold still up — held but not cleared; not wiping site",
+        holdBlocked: true,
+        restartRequested: !!restarted,
+        identity,
+        fill: fillResult,
+        guestContinue,
+        verify: verifyResult,
+        host
+      };
+    }
+
+    // If Continue still there, hit it again before Sign
+    if (await pageHasSignFormContinue(tab.id)) {
+      guestContinue = await trustedClickSignFormContinue(tab.id);
+      await sleep(800);
+    }
+
+    let submitResult = await trustedClickSubmit(tab.id);
+    await sleep(700);
+    // Modal can appear after first submit click — finish verify before anything else
+    if (await pageHasVerifyAddress(tab.id)) {
+      const verifyAfter = await completeAddressVerification(tab.id, identity);
+      if (verifyAfter && !verifyAfter.skipped) {
+        verifyResult = verifyAfter;
+        if (verifyAfter.ok === false) {
+          await chrome.storage.session.set({
+            lastRunAt: Date.now(),
+            lastRunOk: false,
+            lastRunError: "Address verify after submit failed — NOT wiping"
+          });
+          return {
+            ok: false,
+            error: "Address verification after submit incomplete — not wiping",
+            verifyBlocked: true,
+            identity,
+            fill: fillResult,
+            verify: verifyResult,
+            submit: submitResult,
+            host
+          };
+        }
+        await sleep(500);
+        submitResult = await trustedClickSubmit(tab.id);
+        await sleep(500);
+      }
+    }
+    // One more Sign attempt if first CDP click was soft-fail
+    if (!submitResult?.ok) {
+      await sleep(400);
+      submitResult = await trustedClickSubmit(tab.id);
+    }
+
+    const targetUrl =
+      normalizeFormUrl(formUrl) ||
+      normalizeFormUrl((await getSettings()).formUrl) ||
+      normalizeFormUrl(tab.url);
+    if (!targetUrl) {
+      throw new Error("No original form URL saved — open the petition/form and run again.");
+    }
+    await chrome.storage.sync.set({ formUrl: targetUrl });
+
+    // Brief wait for /psf/ navigation, one soft skip attempt, then hard leave.
+    // Do NOT linger — chip-in burns the next cycle and tab memory.
+    for (let w = 0; w < 4; w++) {
+      try {
+        const t = await chrome.tabs.get(tab.id);
+        if (/\/psf\/|\/promote/i.test(String(t?.url || ""))) break;
+      } catch {
+        /* ignore */
+      }
+      await sleep(200);
+    }
+    try {
+      const t = await chrome.tabs.get(tab.id);
+      if (/\/psf\/|\/promote/i.test(String(t?.url || ""))) {
+        // Tap share / copy-link without posting to social, then soft-skip chip-in
+        try {
+          await nudgeShareWithoutPosting(tab.id);
+        } catch {
+          /* ignore */
+        }
+        await dismissPostSignModals(tab.id, 2);
+      }
+    } catch {
+      /* ignore */
+    }
+    // Hard leave every time we're still on the funnel
+    try {
+      const t = await chrome.tabs.get(tab.id);
+      if (/\/psf\/|\/promote_or_share|\/promote\?/i.test(String(t?.url || ""))) {
+        await chrome.tabs.update(tab.id, { url: targetUrl });
+        await sleep(300);
+      }
+    } catch {
+      /* ignore */
+    }
+
+    // Prep next identity for the *next* cycle — don't fill it now
+    const nextIdentity = await generateIdentity(runCountBefore + 1);
+    await setGeoSpoof(nextIdentity);
+    await chrome.storage.session.set({
+      lastIdentity: nextIdentity,
+      pendingIdentity: nextIdentity
+    });
+
+    // Cookies-only wipe → home (full hard wipe was too slow / hung the tab)
+    let resetHow = "cookiesFast+home";
+    let wipeResult = null;
+    const skipWipe = isExcluded(host, exclude);
+    if (!skipWipe) {
+      try {
+        wipeResult = await wipeOriginFast(origin);
+        resetHow = "cookiesFast+home";
+        await chrome.storage.session.set({
+          lastWipeAt: Date.now(),
+          lastWipe: {
+            verified: false,
+            fast: true,
+            cookiesRemoved: wipeResult.cookiesRemoved || 0,
+            before: null,
+            after: null,
+            base: wipeResult.base || null,
+            error: wipeResult.error || null
+          }
+        });
+      } catch (err) {
+        wipeResult = { ok: false, error: String(err?.message || err) };
+        resetHow = "cookiesFast-failed+home";
+      }
+    } else {
+      resetHow = "skipWipe+home";
+    }
+
+    await navigateHomeClean(tab.id, targetUrl);
+
+    const runCount = await bumpRunCount();
+    await chrome.storage.session.set({
+      lastIdentity: nextIdentity,
+      lastRunAt: Date.now(),
+      lastRunOk: true,
+      lastRunError: null
+    });
+
+    return {
+      ok: true,
+      identity,
+      nextIdentity,
+      fill: fillResult,
+      nextFill: null,
+      submitted: !!submitResult?.ok,
+      submit: submitResult,
+      resetHow,
+      wipe: wipeResult,
+      formUrl: targetUrl,
+      host,
+      runCount,
+      geo: {
+        latitude: identity.latitude,
+        longitude: identity.longitude,
+        city: identity.city
+      }
+    };
+  } catch (err) {
+    // Last resort: hard refresh so the next auto-run tick can continue
+    try {
+      if (tab?.id != null && isPageStuckError(err)) {
+        const settings = await getSettings();
+        await recoverPageIfNeeded(tab.id, settings.formUrl || null);
+      }
+    } catch {
+      /* ignore recovery failure */
+    }
+    await chrome.storage.session.set({
+      lastRunAt: Date.now(),
+      lastRunOk: false,
+      lastRunError: String(err?.message || err)
+    });
+    return { ok: false, error: String(err?.message || err), runCount: await getRunCount() };
+  }
+}
+
+async function fillTab(tab) {
+  if (!tab?.id || !tab.url || !originFromUrl(tab.url)) {
+    return { ok: false, error: "Open a normal http(s) page first." };
+  }
+  const stored = await chrome.storage.session.get("pendingIdentity");
+  const identity = stored.pendingIdentity || (await generateIdentity(await getRunCount()));
+  const settings = await getSettings();
+  try {
+    const fillResult = await withHardRefreshRetry(tab.id, settings.formUrl || null, () =>
+      applyLocationToPage(tab.id, identity)
+    );
+    const runCount = await bumpRunCount();
+    await chrome.storage.session.set({
+      lastIdentity: identity,
+      lastRunAt: Date.now(),
+      lastRunOk: true,
+      lastRunError: null
+    });
+    return {
+      ok: true,
+      identity,
+      fill: fillResult || null,
+      host: hostFromUrl(tab.url),
+      runCount
+    };
+  } catch (err) {
+    await chrome.storage.session.set({
+      lastRunAt: Date.now(),
+      lastRunOk: false,
+      lastRunError: String(err?.message || err)
+    });
+    return { ok: false, error: String(err?.message || err), runCount: await getRunCount() };
+  }
+}
+
+async function wipeAndFillTab(tab, host, origin, exclude) {
+  // Prefer the full submit+reset cycle for game testing.
+  return fillSubmitResetTab(tab, host, origin, exclude);
+}
+
+async function setKeepAwake(on) {
+  try {
+    if (on) {
+      // Keeps display + system from sleeping while Chrome is running.
+      await chrome.power.requestKeepAwake("display");
+    } else {
+      await chrome.power.releaseKeepAwake();
+    }
+  } catch {
+    /* power API unavailable */
+  }
+}
+
+async function syncAutoRun(settings) {
+  const runCount = await getRunCount();
+  updateBadge(settings, runCount);
+  if (settings.autoRun) {
+    await chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+    await setKeepAwake(!!settings.keepAwake);
+    // Parallel Press & Hold watcher — runs alongside fill ticks
+    await scheduleHoldWatch();
+    companionHeartbeat("autoRun-on", true).catch(() => {});
+  } else {
+    await chrome.alarms.clear(ALARM_NAME);
+    await clearHoldWatch();
+    await setKeepAwake(false);
+    companionHeartbeat("autoRun-off", false).catch(() => {});
+  }
+}
+
+async function runScheduledTick() {
+  if (tickRunning) return;
+  tickRunning = true;
+  try {
+    const settings = await getSettings();
+    if (!settings.autoRun) return;
+    companionHeartbeat("scheduled-tick", true).catch(() => {});
+
+    // Bot / challenge hold — sit out until it clears
+    const hold = await getBotHold();
+    if (hold.active) {
+      await chrome.storage.session.set({
+        lastRunAt: Date.now(),
+        lastRunOk: false,
+        lastRunError: `Holding ${Math.ceil(hold.remaining / 1000)}s — ${hold.reason || "bot cool-down"}`
+      });
+      return;
+    }
+
+    // Re-assert keep-awake each tick (service worker may have restarted).
+    if (settings.keepAwake) await setKeepAwake(true);
+
+    // Prefer pinned tab; if it died, stop auto-run cleanly (don't chase a dead id)
+    if (settings.autoRunTabId != null && !(await tabAlive(settings.autoRunTabId))) {
+      await clearStaleAutoRunTab(settings.autoRunTabId);
+      return;
+    }
+
+    const { tab, origin, host } = await getTargetTab(settings.autoRunTabId);
+    if (!tab?.id || !origin) {
+      await chrome.storage.session.set({
+        lastRunAt: Date.now(),
+        lastRunOk: false,
+        lastRunError: "Pinned game tab missing — open it and turn Auto-run on again."
+      });
+      return;
+    }
+
+    // Nudge the tab so the machine looks active.
+    try {
+      if (!(await tabAlive(tab.id))) {
+        await clearStaleAutoRunTab(tab.id);
+        return;
+      }
+      await chrome.tabs.update(tab.id, { active: true });
+      if (tab.windowId != null) {
+        await chrome.windows.update(tab.windowId, { focused: true });
+      }
+    } catch (err) {
+      if (isNoTabError(err)) {
+        await clearStaleAutoRunTab(tab.id);
+        return;
+      }
+      /* ignore focus errors */
+    }
+
+    // 3 fills per minute: run this many cycles back-to-back each alarm tick
+    for (let i = 0; i < RUNS_PER_MINUTE; i++) {
+      const live = await getSettings();
+      if (!live.autoRun) break;
+
+      // Manual cool-down only (gateway). Press & Hold is cleared live — don't stop the batch.
+      const liveHold = await getBotHold();
+      if (liveHold.active && !/Press & Hold|hold-pending|Press & Hold hit/i.test(String(liveHold.reason || ""))) {
+        break;
+      }
+
+      const target = await getTargetTab(live.autoRunTabId);
+      if (!target.tab?.id || !target.origin) break;
+      if (!(await tabAlive(target.tab.id))) {
+        await clearStaleAutoRunTab(target.tab.id);
+        break;
+      }
+
+      // Hold → clear → submit (owned by fillSubmitResetTab)
+      try {
+        await waitHoldClearThenReady(target.tab.id, target.host, { maxRounds: 1 });
+      } catch (err) {
+        if (isNoTabError(err)) {
+          await clearStaleAutoRunTab(target.tab.id);
+          break;
+        }
+      }
+
+      let result;
+      try {
+        result = await fillSubmitResetTab(
+          target.tab,
+          target.host,
+          target.origin,
+          live.exclude,
+          live.formUrl
+        );
+      } catch (err) {
+        if (isNoTabError(err)) {
+          await clearStaleAutoRunTab(target.tab.id);
+          break;
+        }
+        result = { ok: false, error: String(err?.message || err) };
+      }
+
+      const errText = String(result?.error || "");
+      if (
+        result &&
+        result.ok === false &&
+        (/502|Bad Gateway|gateway|Cloudflare|challenge|overloaded|hold|bot|human|captcha/i.test(
+          errText
+        ) ||
+          isBotSignal(errText))
+      ) {
+        if (isNoTabError(errText)) {
+          await clearStaleAutoRunTab(target.tab.id);
+          break;
+        }
+        let cleared = { ok: false };
+        try {
+          cleared = await clearBotOnTab(target.tab.id, target.host, { holdMs: 90000 });
+        } catch (err) {
+          if (isNoTabError(err)) {
+            await clearStaleAutoRunTab(target.tab.id);
+            break;
+          }
+        }
+        if (cleared.ok) {
+          if (i < RUNS_PER_MINUTE - 1) await sleep(GAP_BETWEEN_RUNS_MS);
+          continue;
+        }
+        // Gateway / hard Cloudflare → cool-down. Press & Hold → keep going, watch will retry.
+        if (/502|Bad Gateway|gateway|overloaded|Cloudflare/i.test(errText) && !/hold/i.test(errText)) {
+          await escalateBotHold("Rate limit / gateway");
+          break;
+        }
+        await chrome.storage.session.set({
+          lastRunAt: Date.now(),
+          lastRunOk: false,
+          lastRunError: "Press & Hold still up — auto-run keeps going, watcher retrying"
+        });
+        if (i < RUNS_PER_MINUTE - 1) await sleep(GAP_BETWEEN_RUNS_MS);
+        continue;
+      }
+
+      if (result?.ok) {
+        botHoldStrikes = Math.max(0, botHoldStrikes - 1);
+        resetHoldDeadEndStrikes();
+        const count = await getRunCount();
+        if (count > 0 && count % SOFT_HOLD_EVERY === 0) {
+          const softMs = randBetween(SOFT_HOLD_MS_MIN, SOFT_HOLD_MS_MAX);
+          await startBotHold(`Soft hold after ${count} fills`, softMs);
+          break;
+        }
+      }
+
+      if (result?.restartRequested) {
+        break;
+      }
+
+      if (i < RUNS_PER_MINUTE - 1) {
+        await sleep(GAP_BETWEEN_RUNS_MS);
+      }
+    }
+  } catch (err) {
+    if (isNoTabError(err)) {
+      await clearStaleAutoRunTab();
+    }
+    try {
+      await chrome.storage.session.set({
+        lastRunAt: Date.now(),
+        lastRunOk: false,
+        lastRunError: isNoTabError(err)
+          ? "Tab closed — auto-run stopped. Re-open petition and enable Auto-run."
+          : String(err?.message || err)
+      });
+    } catch {
+      /* ignore */
+    }
+  } finally {
+    tickRunning = false;
+  }
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === ALARM_NAME) {
+    runScheduledTick().catch(() => {});
+    return;
+  }
+  if (alarm.name === HOLD_WATCH_ALARM) {
+    runHoldWatchTick().catch(() => {});
+    return;
+  }
+  if (alarm.name === COMMENT_CADENCE_ALARM) {
+    getCommentCadence()
+      .then((c) => {
+        if (c.enabled) return runCommentCadenceBatch({ limit: c.batchSize || 10 });
+        return null;
+      })
+      .catch(() => {});
+  }
+});
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  (async () => {
+    if (msg?.type === "wipeOrigin") {
+      sendResponse(await wipeOrigin(msg.origin, { tabId: msg.tabId }));
+      return;
+    }
+    if (msg?.type === "wipeCurrentTab") {
+      const { tab, origin, host } = await getActiveHttpTab();
+      const settings = await getSettings();
+      if (!origin) {
+        sendResponse({ ok: false, error: "Open a normal http(s) page first." });
+        return;
+      }
+      if (isExcluded(host, settings.exclude)) {
+        sendResponse({ ok: false, error: `Excluded: ${host}`, excluded: true });
+        return;
+      }
+      const result = await wipeOrigin(origin, { tabId: tab?.id });
+      await chrome.storage.session.set({
+        lastWipeAt: Date.now(),
+        lastWipe: {
+          verified: !!result.verified,
+          cookiesRemoved: result.cookiesRemoved || 0,
+          before: result.before?.total ?? null,
+          after: result.after?.total ?? null,
+          base: result.base || null,
+          error: result.error || null
+        }
+      });
+      if (msg.reload && tab?.id != null) {
+        await chrome.tabs.reload(tab.id);
+      }
+      sendResponse({ ...result, host, reloaded: !!msg.reload });
+      return;
+    }
+    if (msg?.type === "fillCurrentTab") {
+      const { tab } = await getActiveHttpTab();
+      sendResponse(await fillTab(tab));
+      return;
+    }
+    if (msg?.type === "wipeAndFill" || msg?.type === "fillSubmitReset") {
+      const { tab, origin, host } = await getActiveHttpTab();
+      const settings = await getSettings();
+      if (tab?.url && !isThankYouUrl(tab.url)) {
+        const formUrl = normalizeFormUrl(tab.url);
+        if (formUrl) await chrome.storage.sync.set({ formUrl });
+      }
+      const latest = await getSettings();
+      sendResponse(
+        await fillSubmitResetTab(tab, host, origin, settings.exclude, latest.formUrl)
+      );
+      return;
+    }
+    if (msg?.type === "ensurePetitionAutoRun") {
+      sendResponse(await ensurePetitionAutoRun());
+      return;
+    }
+    if (msg?.type === "setAutoRun") {
+      let tab = null;
+      if (msg.tabId != null) {
+        try {
+          tab = await chrome.tabs.get(msg.tabId);
+        } catch {
+          tab = null;
+        }
+      }
+      if (!tab) {
+        ({ tab } = await getActiveHttpTab());
+      }
+      const autoRun = !!msg.autoRun;
+      const keepAwake = msg.keepAwake !== false;
+      const existing = await getSettings();
+      const wasRunning = !!existing.autoRun;
+      const formUrl =
+        tab?.url && !isThankYouUrl(tab.url)
+          ? normalizeFormUrl(tab.url)
+          : existing.formUrl;
+      const patch = {
+        autoRun,
+        keepAwake,
+        autoRunTabId: autoRun && tab?.id != null ? tab.id : null,
+        formUrl: formUrl || existing.formUrl
+      };
+      await chrome.storage.sync.set(patch);
+      const settings = await getSettings();
+      await syncAutoRun(settings);
+      if (autoRun) {
+        suppressBrowserRestart = false;
+        resetHoldDeadEndStrikes();
+        runScheduledTick();
+      } else if (wasRunning && !suppressBrowserRestart && msg.skipRestart !== true) {
+        // Intentional stop → clean Chrome relaunch so the next cycle starts fresh
+        await requestBrowserRestart(msg.reason || "intentional-stop");
+      }
+      sendResponse({
+        ok: true,
+        autoRun,
+        keepAwake,
+        autoRunTabId: patch.autoRunTabId,
+        formUrl: patch.formUrl,
+        host: tab?.url ? hostFromUrl(tab.url) : null,
+        restartOnStop: settings.restartOnStop
+      });
+      return;
+    }
+    if (msg?.type === "requestBrowserRestart") {
+      sendResponse(
+        await requestBrowserRestart(msg.reason || "manual", { force: !!msg.force })
+      );
+      return;
+    }
+    if (msg?.type === "resetRunCount") {
+      const runCount = await resetRunCount();
+      sendResponse({ ok: true, runCount });
+      return;
+    }
+    if (msg?.type === "botHoldSeen" || msg?.type === "holdChallengeHit") {
+      // Page saw Press & Hold — clear with trusted mouse (~30s+) while auto-run keeps going
+      const tabId = _sender?.tab?.id;
+      const host = msg.host || (_sender?.tab?.url ? hostFromUrl(_sender.tab.url) : null);
+
+      if (msg.cleared && msg.host && msg.strategy) {
+        await rememberBotClear(msg.host, msg.strategy);
+      }
+
+      if (tabId && (msg.needsTrusted || !msg.cleared || msg?.type === "holdChallengeHit")) {
+        // During a fill cycle, waitHoldClearThenReady owns the hold→submit order
+        if (!tickRunning) {
+          waitHoldClearThenReady(tabId, host, { maxRounds: 2 }).catch(() => {});
+        }
+        sendResponse({ ok: true, clearing: !tickRunning, deferred: !!tickRunning });
+        return;
+      }
+
+      await chrome.storage.session.set({
+        lastRunAt: Date.now(),
+        lastRunOk: !!msg.cleared,
+        lastRunError: msg.cleared
+          ? `Auto-held "${msg.strategy?.label || "Hold"}" — cleared`
+          : `Press & Hold seen — "${msg.strategy?.label || "Hold"}"`
+      });
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg?.type === "clearBotNow") {
+      const settings = await getSettings();
+      const { tab, host } = await getTargetTab(settings.autoRunTabId);
+      if (!tab?.id) {
+        sendResponse({ ok: false, error: "Open a normal http(s) page first." });
+        return;
+      }
+      // Focus petition tab so CDP mouse/touch actually hits the page (not the popup)
+      try {
+        await chrome.tabs.update(tab.id, { active: true });
+        if (tab.windowId != null) {
+          await chrome.windows.update(tab.windowId, { focused: true });
+        }
+      } catch {
+        /* ignore */
+      }
+      await sleep(250);
+      const result = await clearBotOnTab(tab.id, host, {
+        holdMs: Number(msg.holdMs) > 0 ? Number(msg.holdMs) : undefined
+      });
+      const memory = await getBotClearMemory(host);
+      sendResponse({
+        ...result,
+        host,
+        learned: memory.length,
+        tabId: tab.id,
+        tabUrl: tab.url || null,
+        aim: result.trusted
+          ? { x: result.trusted.x, y: result.trusted.y, touch: result.trusted.touch }
+          : null,
+        locateDetail: result.locate
+          ? {
+              found: !!result.locate.found,
+              label: result.locate.label,
+              via: result.locate.via,
+              x: result.locate.x,
+              y: result.locate.y,
+              reason: result.locate.reason
+            }
+          : null
+      });
+      return;
+    }
+    if (msg?.type === "setBotHold") {
+      if (msg.clear) {
+        await clearBotHold();
+        sendResponse({ ok: true, cleared: true, hold: await getBotHold() });
+        return;
+      }
+      const ms = Number(msg.ms) > 0 ? Number(msg.ms) : 300000;
+      const hold = await startBotHold(msg.reason || "Manual hold", ms);
+      sendResponse({ ok: true, hold });
+      return;
+    }
+    if (msg?.type === "getStatus") {
+      const { tab, origin, host } = await getActiveHttpTab();
+      const settings = await getSettings();
+      const stored = await chrome.storage.session.get([
+        "lastIdentity",
+        "lastRunAt",
+        "lastRunOk",
+        "lastRunError",
+        "botHoldUntil",
+        "botHoldReason",
+        "lastWipe",
+        "lastWipeAt"
+      ]);
+      const runCount = await getRunCount();
+      const hold = await getBotHold();
+      const learned = host ? await getBotClearMemory(host) : [];
+      let cookieProbe = null;
+      if (host) {
+        try {
+          cookieProbe = await countSiteCookies(registrableDomain(host));
+        } catch {
+          cookieProbe = null;
+        }
+      }
+      const cadence = await getCommentCadence();
+      sendResponse({
+        autoWipe: settings.autoWipe,
+        autoRun: settings.autoRun,
+        keepAwake: settings.keepAwake,
+        restartOnStop: settings.restartOnStop,
+        autoRunTabId: settings.autoRunTabId,
+        formUrl: settings.formUrl,
+        exclude: settings.exclude,
+        host,
+        origin,
+        excluded: isExcluded(host, settings.exclude),
+        url: tab?.url || null,
+        lastIdentity: stored.lastIdentity || null,
+        lastRunAt: stored.lastRunAt || null,
+        lastRunOk: stored.lastRunOk,
+        lastRunError: stored.lastRunError || null,
+        lastWipe: stored.lastWipe || null,
+        lastWipeAt: stored.lastWipeAt || null,
+        cookieProbe,
+        runCount,
+        botHold: hold,
+        botLearned: learned.length,
+        commentCadence: {
+          enabled: !!cadence.enabled,
+          queue: cadence.queue?.length || 0,
+          done: cadence.done?.length || 0,
+          nextBatchAt: cadence.nextBatchAt || null,
+          batchRunning: !!cadence.batchRunning
+        }
+      });
+      return;
+    }
+    if (msg?.type === "seedCommentCadence") {
+      sendResponse(await seedCommentCadence({ onlyIfEmpty: !!msg.onlyIfEmpty }));
+      return;
+    }
+    if (msg?.type === "getCommentCadenceStatus") {
+      sendResponse({ ok: true, cadence: await getCommentCadence() });
+      return;
+    }
+    if (msg?.type === "setCommentCadence") {
+      const patch = {};
+      if (typeof msg.enabled === "boolean") patch.enabled = msg.enabled;
+      if (msg.batchSize != null) patch.batchSize = Number(msg.batchSize) || 10;
+      if (msg.intervalMs != null) patch.intervalMs = Number(msg.intervalMs);
+      const next = await setCommentCadenceState(patch);
+      if (next.enabled) {
+        // Pause fast auto-run while cadence owns pacing — do NOT relaunch Chrome
+        const settings = await getSettings();
+        if (next.pauseAutoRun !== false && settings.autoRun) {
+          suppressBrowserRestart = true;
+          await chrome.storage.sync.set({ autoRun: false });
+          await syncAutoRun({ ...settings, autoRun: false });
+        }
+        if (!next.nextBatchAt || next.nextBatchAt < Date.now()) {
+          await scheduleNextCommentCadence(Date.now());
+        }
+      } else {
+        try {
+          await chrome.alarms.clear(COMMENT_CADENCE_ALARM);
+        } catch {
+          /* ignore */
+        }
+      }
+      sendResponse({ ok: true, cadence: await getCommentCadence() });
+      return;
+    }
+    if (msg?.type === "runCommentCadenceBatch") {
+      sendResponse(
+        await runCommentCadenceBatch({
+          limit: msg.limit != null ? Number(msg.limit) : undefined
+        })
+      );
+      return;
+    }
+    sendResponse({ ok: false, error: "Unknown message" });
+  })().catch((err) => {
+    try {
+      sendResponse({
+        ok: false,
+        error: isNoTabError(err)
+          ? "Tab was closed — reopen the petition and try again."
+          : String(err?.message || err)
+      });
+    } catch {
+      /* channel closed */
+    }
+  });
+  return true;
+});
+
+chrome.webNavigation.onCommitted.addListener(async (details) => {
+  if (details.frameId !== 0) return;
+  if (details.transitionType === "reload") return;
+
+  const settings = await getSettings();
+  if (!settings.autoWipe) return;
+
+  const nextHost = hostFromUrl(details.url);
+  const nextOrigin = originFromUrl(details.url);
+  if (!nextHost || !nextOrigin) return;
+
+  const prevHost = lastHostByTab.get(details.tabId);
+  lastHostByTab.set(details.tabId, nextHost);
+
+  if (!prevHost || prevHost === nextHost) return;
+  if (isExcluded(prevHost, settings.exclude)) return;
+
+  const prevOrigin = `https://${prevHost}`;
+  try {
+    await wipeOrigin(prevOrigin, { tabId: details.tabId });
+  } catch {
+    /* ignore */
+  }
+});
+
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  lastHostByTab.delete(tabId);
+  const settings = await getSettings();
+  if (settings.autoRun && settings.autoRunTabId === tabId) {
+    await chrome.storage.sync.set({ autoRun: false, autoRunTabId: null });
+    await syncAutoRun({ ...settings, autoRun: false });
+    await requestBrowserRestart(`tab-removed-${tabId}`);
+  }
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (changeInfo.status === "complete" && tab.url) {
+    const host = hostFromUrl(tab.url);
+    if (host) lastHostByTab.set(tabId, host);
+  }
+
+  // Auto-run: on each refresh, spoof geolocation to the pending/current place (Norwalk-heavy).
+  if (changeInfo.status !== "complete") return;
+  try {
+    const settings = await getSettings();
+    if (!settings.autoRun || settings.autoRunTabId !== tabId) return;
+    const stored = await chrome.storage.session.get(["pendingIdentity", "lastIdentity"]);
+    const identity =
+      stored.pendingIdentity ||
+      stored.lastIdentity ||
+      (await generateIdentity(await getRunCount()));
+    // Default toward Norwalk if somehow missing coords
+    if (!identity.latitude) {
+      identity.latitude = 41.1176;
+      identity.longitude = -73.4082;
+      identity.city = identity.city || "Norwalk";
+    }
+    await injectGeo(tabId, identity);
+  } catch {
+    /* ignore */
+  }
+});
