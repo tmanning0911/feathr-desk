@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fresh Session Chrome</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <h1>Fresh Session Chrome <span id="extVersion" class="sub"></span></h1>
+    <p class="sub">Chrome · Norwalk CT · comments ~every 3 fills (unique text; emoji may repeat).</p>
+  </header>
+
+  <section class="card site">
+    <p class="label">This page</p>
+    <p id="host" class="host">—</p>
+    <p id="note" class="note"></p>
+  </section>
+
+  <section class="card counter-card">
+    <p class="label">Fills completed</p>
+    <p id="runCount" class="counter">0</p>
+    <button id="resetCount" type="button" class="ghost">Reset counter</button>
+  </section>
+
+  <section class="card">
+    <button id="wipeAndFill" type="button" class="primary">Fill → Submit → Reset</button>
+    <button id="clearBot" type="button" class="ghost">Clear Press &amp; Hold / bot</button>
+    <button id="fillOnly" type="button" class="ghost">Fill only (no submit)</button>
+    <button id="wipeReload" type="button" class="ghost">Wipe this site &amp; reload</button>
+    <button id="wipeOnly" type="button" class="ghost">Wipe without reload</button>
+  </section>
+
+  <section class="card row">
+    <div>
+      <p class="label">Auto-run 2× per minute</p>
+      <p class="hint">About every minute: 2× fill → address verify → sign → skip → reset. (~20–35s each)</p>
+    </div>
+    <label class="switch">
+      <input id="autoRun" type="checkbox" />
+      <span class="slider"></span>
+    </label>
+  </section>
+
+  <section class="card row">
+    <div>
+      <p class="label">Bot hold</p>
+      <p id="holdHint" class="hint">Pause auto-run so challenges / rate limits can clear.</p>
+    </div>
+    <label class="switch">
+      <input id="botHold" type="checkbox" />
+      <span class="slider"></span>
+    </label>
+  </section>
+
+  <section class="card row">
+    <div>
+      <p class="label">Keep laptop awake</p>
+      <p class="hint">Stops display sleep while auto-run is on (lid must stay open).</p>
+    </div>
+    <label class="switch">
+      <input id="keepAwake" type="checkbox" />
+      <span class="slider"></span>
+    </label>
+  </section>
+
+  <p id="runStatus" class="note run-status"></p>
+
+  <section class="card" id="identityCard" hidden>
+    <p class="label">Last identity</p>
+    <dl id="identity" class="identity"></dl>
+  </section>
+
+  <section class="card row">
+    <div>
+      <p class="label">Auto-wipe when I leave a site</p>
+      <p class="hint">Clears the site you left (not excluded ones).</p>
+    </div>
+    <label class="switch">
+      <input id="autoWipe" type="checkbox" />
+      <span class="slider"></span>
+    </label>
+  </section>
+
+  <section class="card">
+    <p class="label">Never wipe these hosts</p>
+    <textarea id="exclude" rows="5" spellcheck="false" placeholder="one host per line"></textarea>
+    <button id="saveExclude" type="button" class="ghost">Save list</button>
+  </section>
+
+  <p id="msg" class="msg" role="status"></p>
+
+  <footer>
+    <p><strong>IP location:</strong> Cloudflare WARP is on, but it cannot select Memphis (often exits NYC/Ashburn). For a Memphis IP use a VPN with Memphis/Nashville servers. <strong>GPS:</strong> extension now uses Chrome debugger Sensors override (you’ll see a debug banner).</p>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>
