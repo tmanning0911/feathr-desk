@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.29",
+  "version": "1.9.30",
   "description": "Chrome: CT fills; paced comment cadence (~10/8h); Press & Hold clear; restart-on-stop via local companion.",
   "permissions": [
     "storage",

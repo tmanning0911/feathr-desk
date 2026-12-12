@@ -27,7 +27,7 @@ const HOLD_WATCH_MS = 3500;
 /** Local companion (LaunchAgent) — quit+relaunch Chrome when auto-run stops/sticks. */
 const RESTART_HOOK_BASE = "http://127.0.0.1:8766";
 /** Consecutive Press & Hold dead-ends before forcing a browser restart. */
-const HOLD_DEAD_END_RESTART_AFTER = 2;
+const HOLD_DEAD_END_RESTART_AFTER = 8;
 /** Debounce duplicate restart POSTs from the service worker. */
 const RESTART_REQUEST_COOLDOWN_MS = 90000;
 
