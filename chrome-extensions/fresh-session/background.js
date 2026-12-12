@@ -31,10 +31,13 @@ const RESTART_HOOK_BASE = "http://127.0.0.1:8766";
  * wipe+reload usually avoids the widget. Only restart Chrome after many failed wipes.
  */
 const HOLD_DEAD_END_RESTART_AFTER = 24;
-/** Max trusted-hold rounds before we wipe cookies and skip (prefer avoid over clear). */
-const HOLD_CLEAR_ROUNDS_BEFORE_WIPE = 1;
-/** Short hold attempt only — then wipe. Full 90s presses caused thrash. */
-const HOLD_QUICK_CLEAR_MS = 18000;
+/**
+ * Trusted-hold rounds before wipe. 0 = wipe immediately (Change.org hold is
+ * session-tied; completing it stalls auto-run for 45s+ and still fails often).
+ */
+const HOLD_CLEAR_ROUNDS_BEFORE_WIPE = 0;
+/** If we ever attempt a clear, keep it short — trustedPressAndHold must honor this. */
+const HOLD_QUICK_CLEAR_MS = 8000;
 /** Debounce duplicate restart POSTs from the service worker. */
 const RESTART_REQUEST_COOLDOWN_MS = 90000;
 /** Debounce wipe-escape so hold watch + fill don't double-wipe. */
@@ -1632,9 +1635,16 @@ async function trustedPressAndHold(tabId, x, y, holdMs) {
   }
 
   const target = { tabId };
-  // HUMAN Press & Hold often needs ~35–45s; blank progress pill mid-hold is NOT cleared yet.
-  const maxMs = Math.max(45000, Number(holdMs) || 90000);
-  const minHoldBeforeClearCheck = Math.min(42000, Math.max(35000, Math.floor(maxMs * 0.45)));
+  // Honor short holdMs (wipe-first path). Only use the old 45s HUMAN floor for long clears.
+  const requestedHold = Number(holdMs);
+  const maxMs =
+    Number.isFinite(requestedHold) && requestedHold > 0 && requestedHold < 30000
+      ? Math.max(4000, requestedHold)
+      : Math.max(45000, requestedHold || 90000);
+  const minHoldBeforeClearCheck =
+    maxMs < 30000
+      ? Math.min(maxMs, Math.max(2500, Math.floor(maxMs * 0.55)))
+      : Math.min(42000, Math.max(35000, Math.floor(maxMs * 0.45)));
   let attachedHere = false;
 
   const mouse = (params) =>
@@ -1947,13 +1957,28 @@ async function locateHoldForCdp(tabId, preferredHold) {
  * Try to clear hold-to-verify / checkbox / verify buttons.
  * Prefers trusted CDP press-and-hold for "Press & Hold" challenges.
  */
-async function clearBotOnTab(tabId, host, { holdMs } = {}) {
+async function clearBotOnTab(tabId, host, { holdMs, skipTrustedHold = false } = {}) {
   if (!(await tabAlive(tabId))) {
     return { ok: false, error: `No tab with id: ${tabId}`, cleared: false };
   }
   await injectBotClear(tabId);
   const memory = await getBotClearMemory(host);
   const preferredHold = holdMs || 90000;
+  // Wipe-first mode: never start a long CDP press from short/zero budgets.
+  if (
+    skipTrustedHold ||
+    (Number.isFinite(Number(holdMs)) && Number(holdMs) > 0 && Number(holdMs) < 30000)
+  ) {
+    const health = await inspectPageHealth(tabId);
+    return {
+      ok: false,
+      cleared: false,
+      skippedTrustedHold: true,
+      stillChallenged: !!(health.holdBtn || health.reason === "challenge"),
+      health,
+      via: "skip-trusted-hold"
+    };
+  }
 
   const locate = await locateHoldForCdp(tabId, preferredHold);
 
@@ -2149,22 +2174,7 @@ async function ensureNoHoldChallenge(tabId, host) {
 
   holdClearRunning = true;
   try {
-    await chrome.storage.session.set({
-      lastRunAt: Date.now(),
-      lastRunOk: false,
-      lastRunError: "Press & Hold hit — quick clear, else wipe+reload…"
-    });
-    const result = await clearBotOnTab(tabId, host, { holdMs: HOLD_QUICK_CLEAR_MS });
-    if (result.cleared) {
-      resetHoldDeadEndStrikes();
-      await chrome.storage.session.set({
-        lastRunAt: Date.now(),
-        lastRunOk: true,
-        lastRunError: `Press & Hold cleared (${result.via}) — auto-run continuing`
-      });
-      return result;
-    }
-    // Durable path: wipe site storage so the widget almost never sticks
+    // Wipe-first — do not spend 45s+ on CDP hold from the watcher.
     const settings = await getSettings();
     const escaped = await escapeHoldWithWipe(
       tabId,
@@ -2704,34 +2714,35 @@ async function waitHoldClearThenReady(
 ) {
   if (!tabId) return { ok: true, skipped: true };
 
+  await awaitHoldClearIdle();
+
+  let health;
+  try {
+    health = await inspectPageHealth(tabId);
+  } catch {
+    return { ok: false, reason: "health-check-failed" };
+  }
+
+  if (health.ok && !health.holdBtn) {
+    return { ok: true, cleared: false, health };
+  }
+
+  // Real gateway (502) — caller handles; don't refresh here
+  if (health.reason === "gateway" && !health.holdBtn) {
+    return { ok: false, reason: "gateway", health };
+  }
+
+  const needsHold =
+    health.holdBtn ||
+    health.reason === "challenge" ||
+    isHoldChallengeHealth(health);
+
+  if (!needsHold) {
+    return { ok: !!health.ok, reason: health.reason, health };
+  }
+
+  // Optional short clear rounds (usually 0 — wipe-first)
   for (let round = 0; round < maxRounds; round++) {
-    await awaitHoldClearIdle();
-
-    let health;
-    try {
-      health = await inspectPageHealth(tabId);
-    } catch {
-      return { ok: false, reason: "health-check-failed" };
-    }
-
-    if (health.ok && !health.holdBtn) {
-      return { ok: true, cleared: round > 0, health };
-    }
-
-    // Real gateway (502) — caller handles; don't refresh here
-    if (health.reason === "gateway" && !health.holdBtn) {
-      return { ok: false, reason: "gateway", health };
-    }
-
-    const needsHold =
-      health.holdBtn ||
-      health.reason === "challenge" ||
-      isHoldChallengeHealth(health);
-
-    if (!needsHold) {
-      return { ok: !!health.ok, reason: health.reason, health };
-    }
-
     await chrome.storage.session.set({
       lastRunAt: Date.now(),
       lastRunOk: false,
@@ -2749,7 +2760,7 @@ async function waitHoldClearThenReady(
       if (isNoTabError(err)) return { ok: false, reason: "no-tab" };
       throw err;
     }
-    await sleep(1200);
+    await sleep(800);
 
     const after = await inspectPageHealth(tabId);
     if (!after.holdBtn && (after.ok || result.cleared)) {
