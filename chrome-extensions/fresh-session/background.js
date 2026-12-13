@@ -23,6 +23,29 @@ const HOLD_WIPE_STREAK_COOL_AFTER = 3;
 const HOLD_WIPE_STREAK_COOL_MS = 120000;
 let holdWipeStreak = 0;
 /**
+ * Circuit breaker: after this many hold wipes without a successful fill,
+ * STOP wiping and just attempt fills. False hold detection was freezing
+ * runCount at 1520 by wiping a clean sign form forever.
+ */
+const HOLD_WIPE_SUSPEND_AFTER = 2;
+const HOLD_WIPE_SUSPEND_MS = 10 * 60 * 1000;
+let holdWipeSuspendedUntil = 0;
+
+function holdWipeIsSuspended() {
+  return Date.now() < holdWipeSuspendedUntil;
+}
+
+function suspendHoldWipes(why) {
+  holdWipeSuspendedUntil = Date.now() + HOLD_WIPE_SUSPEND_MS;
+  holdWipeStreak = 0;
+  return chrome.storage.session.set({
+    lastRunAt: Date.now(),
+    lastRunOk: false,
+    lastRunError: `Hold-wipe SUSPENDED ${Math.round(HOLD_WIPE_SUSPEND_MS / 60000)}m (${why}) — filling through`,
+    holdWipeSuspendedUntil
+  });
+}
+/**
  * NEVER attach chrome.debugger for geo on the hot path.
  * CDP leaves the green “started debugging this browser” banner and is a
  * strong HUMAN/PX automation signal — primary cause of Press & Hold.
@@ -772,6 +795,8 @@ function withTimeout(promise, ms, label) {
 }
 
 // Boot path (reload / idle wake) — not only onInstalled/onStartup.
+// Immediately suspend hold-wipes so a stuck wipe loop cannot freeze runCount.
+suspendHoldWipes("sw-boot-unstick").catch(() => {});
 restoreAutoRunAfterSwWake().catch(() => {});
 scheduleAutoRunWatchdog().catch(() => {});
 
@@ -2550,6 +2575,14 @@ async function clearBotOnTab(tabId, host, { holdMs, skipTrustedHold = false } = 
  */
 async function ensureNoHoldChallenge(tabId, host) {
   if (!tabId || holdClearRunning) return { ok: true, skipped: true };
+  if (holdWipeIsSuspended()) return { ok: true, skipped: true, reason: "hold-wipe-suspended" };
+  try {
+    if (await pageHasOpenSignForm(tabId)) {
+      return { ok: true, skipped: true, reason: "sign-form-open" };
+    }
+  } catch {
+    /* ignore */
+  }
 
   let needsClear = false;
   try {
@@ -2930,28 +2963,27 @@ async function inspectPageHealth(tabId) {
           /error code:\s*5\d\d/i.test(blob) ||
           /cf-error|cloudflare/i.test(title) ||
           (/Attention Required/i.test(title) && /cloudflare/i.test(blob));
-        // Prefer hold-specific copy. Bare /captcha/ matches Change.org marketing
-        // HTML and caused false wipe thrash → more real Press & Hold.
+        // Prefer visible page TEXT for hold copy. Matching against full HTML/JS
+        // falsely wipes a clean sign form (stuck runCount) — "captcha"/PX strings
+        // live in bundles even when the widget is not shown.
         const challenge =
           /Just a moment/i.test(title) ||
-          /Checking your browser/i.test(blob) ||
-          /Enable JavaScript and cookies/i.test(blob) ||
-          /verify you are human/i.test(blob) ||
-          /are you a robot/i.test(blob) ||
-          /internet\s*bot/i.test(blob) ||
-          /just\s*checking/i.test(blob) ||
-          /prove\s+that\s+you('?re| are)\s+human/i.test(blob) ||
-          /px-captcha|#px-captcha|perimeterx/i.test(blob) ||
-          /unusual activity/i.test(blob) ||
-          /rate.?limit/i.test(blob) ||
-          /too many (requests|attempts)/i.test(blob) ||
-          /access denied/i.test(blob) ||
-          /hold to verify/i.test(blob) ||
-          /hold to confirm/i.test(blob) ||
-          /press\s*(&|and)?\s*hold/i.test(blob) ||
-          /confirm you are\s*(a\s*)?human/i.test(blob) ||
-          /\bbold\s*hold\b/i.test(blob) ||
-          /before we continue/i.test(blob) ||
+          /Checking your browser/i.test(text) ||
+          /Enable JavaScript and cookies/i.test(text) ||
+          /verify you are human/i.test(text) ||
+          /are you a robot/i.test(text) ||
+          /internet\s*bot/i.test(text) ||
+          /just\s*checking/i.test(text) ||
+          /prove\s+that\s+you('?re| are)\s+human/i.test(text) ||
+          /unusual activity/i.test(text) ||
+          /rate.?limit/i.test(text) ||
+          /too many (requests|attempts)/i.test(text) ||
+          /access denied/i.test(text) ||
+          /hold to verify/i.test(text) ||
+          /hold to confirm/i.test(text) ||
+          /press\s*(&|and)?\s*hold/i.test(text) ||
+          /confirm you are\s*(a\s*)?human/i.test(text) ||
+          /\bbold\s*hold\b/i.test(text) ||
           /(^|\n)\s*hold\s*(\n|$)/i.test(text);
         // Also flag visible Hold / Press & Hold buttons in the DOM
         let holdBtn = false;
@@ -2986,20 +3018,31 @@ async function inspectPageHealth(tabId) {
             break;
           }
           if (!holdBtn) {
-            // HUMAN widget with no readable light-DOM text (incl. blank progress state)
+            // Only count PX widget if VISIBLE and on-screen (hidden nodes stay in DOM).
             const px = document.querySelector(
               "#px-captcha, [id*='px-captcha'], [class*='px-captcha'], [class*='human-challenge']"
             );
             if (px) {
+              const style = window.getComputedStyle(px);
               const r = px.getBoundingClientRect();
-              if (r.width >= 40 && r.height >= 30) holdBtn = true;
+              if (
+                style.display !== "none" &&
+                style.visibility !== "hidden" &&
+                r.width >= 40 &&
+                r.height >= 30 &&
+                r.bottom > 0 &&
+                r.top < window.innerHeight
+              ) {
+                holdBtn = true;
+              }
             }
           }
+          // Blank-pill / iframe heuristics only when visible TEXT says Press & Hold
+          // (not HTML/JS bundles — those caused wipe loops on a clean sign form).
           if (!holdBtn) {
-            // Blank pill overlay: large empty button/div while challenge copy is nearby
             const challengeHint =
-              /press\s*(&|and)?\s*hold|hold to verify|confirm you are|before we continue|verify you are human|keep holding/i.test(
-                blob
+              /press\s*(&|and)?\s*hold|hold to verify|before we continue|internet\s*bot|keep holding/i.test(
+                text
               );
             if (challengeHint) {
               for (const el of document.querySelectorAll(
@@ -3015,17 +3058,13 @@ async function inspectPageHealth(tabId) {
                 break;
               }
             }
-          }
-          if (!holdBtn) {
-            const challengeHint =
-              /press\s*(&|and)?\s*hold|hold to verify|confirm you are|before we continue|verify you are human/i.test(
-                blob
-              );
-            if (challengeHint) {
+            if (!holdBtn && challengeHint) {
               for (const f of document.querySelectorAll("iframe")) {
                 const meta = `${f.src || ""} ${f.title || ""} ${f.id || ""} ${f.className || ""}`;
                 if (!/captcha|px-|human|hold|challenge|perimeter/i.test(meta)) continue;
                 const r = f.getBoundingClientRect();
+                const style = window.getComputedStyle(f);
+                if (style.display === "none" || style.visibility === "hidden") continue;
                 if (r.width >= 50 && r.height >= 40) {
                   holdBtn = true;
                   break;
@@ -3104,9 +3143,38 @@ function isHoldChallengeHealth(health) {
   if (!health) return false;
   if (health.holdBtn) return true;
   const detail = String(health.detail || "");
-  return /press\s*(&|and)?\s*hold|hold to verify|before we continue|internet\s*bot|px-captcha|confirm you are\s*(a\s*)?human/i.test(
+  return /press\s*(&|and)?\s*hold|hold to verify|internet\s*bot|px-captcha|confirm you are\s*(a\s*)?human/i.test(
     detail
   );
+}
+
+/** Visible First/Last/Email form = fillable; do not wipe for phantom holds. */
+async function pageHasOpenSignForm(tabId) {
+  if (!tabId) return false;
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const inputs = [...document.querySelectorAll("input")].filter((el) => {
+          const style = window.getComputedStyle(el);
+          if (style.display === "none" || style.visibility === "hidden") return false;
+          const r = el.getBoundingClientRect();
+          return r.width >= 40 && r.height >= 12;
+        });
+        const blob = (el) =>
+          `${el.name || ""} ${el.id || ""} ${el.placeholder || ""} ${el.getAttribute("aria-label") || ""} ${el.autocomplete || ""}`;
+        const hasFirst = inputs.some((i) => /first/i.test(blob(i)));
+        const hasLast = inputs.some((i) => /last/i.test(blob(i)));
+        const hasEmail = inputs.some(
+          (i) => i.type === "email" || /email/i.test(blob(i))
+        );
+        return (hasFirst && hasLast) || (hasEmail && (hasFirst || hasLast));
+      }
+    });
+    return !!results?.[0]?.result;
+  } catch {
+    return false;
+  }
 }
 
 async function awaitHoldClearIdle() {
@@ -3129,6 +3197,18 @@ async function waitHoldClearThenReady(
   if (!tabId) return { ok: true, skipped: true };
 
   await awaitHoldClearIdle();
+
+  // Circuit breaker / clean form: never wipe — fill through (unstick runCount).
+  if (holdWipeIsSuspended()) {
+    return { ok: true, skipped: true, reason: "hold-wipe-suspended" };
+  }
+  try {
+    if (await pageHasOpenSignForm(tabId)) {
+      return { ok: true, skipped: true, reason: "sign-form-open" };
+    }
+  } catch {
+    /* continue with health check */
+  }
 
   let health;
   try {
@@ -3158,6 +3238,15 @@ async function waitHoldClearThenReady(
     holdBtn: !!health.holdBtn,
     detail: String(health.detail || "").slice(0, 80)
   });
+
+  // Still look like a sign form under a false holdBtn? Prefer fill over wipe.
+  try {
+    if (await pageHasOpenSignForm(tabId)) {
+      return { ok: true, skipped: true, reason: "sign-form-open-override" };
+    }
+  } catch {
+    /* ignore */
+  }
 
   // Optional short clear rounds (usually 0 — wipe-first); CDP hold disabled.
   for (let round = 0; round < maxRounds; round++) {
@@ -3193,6 +3282,9 @@ async function waitHoldClearThenReady(
   }
 
   if (wipeIfStuck) {
+    if (holdWipeIsSuspended()) {
+      return { ok: true, skipped: true, reason: "hold-wipe-suspended" };
+    }
     const escaped = await escapeHoldWithWipe(
       tabId,
       formUrl,
@@ -3202,6 +3294,16 @@ async function waitHoldClearThenReady(
     await noteHoldWiped();
     holdDeadEndStrikes += 1;
     holdWipeStreak += 1;
+    // After repeated wipes with no fill success, stop wiping — fill through.
+    if (holdWipeStreak >= HOLD_WIPE_SUSPEND_AFTER) {
+      await suspendHoldWipes(`streak=${holdWipeStreak}`);
+      return {
+        ok: true,
+        skipped: true,
+        reason: "hold-wipe-suspended-after-streak",
+        wipe: escaped
+      };
+    }
     // Cool down after wipe so the next load isn't immediately re-challenged.
     let pause = HOLD_POST_WIPE_PAUSE_MS;
     if (holdWipeStreak >= HOLD_WIPE_STREAK_COOL_AFTER) {
@@ -4056,8 +4158,10 @@ async function fillSubmitResetTab(
     await recoverPageIfNeeded(tab.id, formUrl);
 
     // Pre-cycle cookie wipe every time on change.org (skip if hold-wipe just ran).
+    // Use post-wipe pause window (not the 4s debounce) so we don't double-wipe
+    // right after escaping hold — that re-summons PX and freezes runCount.
     let prepWipe = null;
-    const recentlyHoldWiped = Date.now() - lastHoldWipeAt < HOLD_WIPE_COOLDOWN_MS;
+    const recentlyHoldWiped = Date.now() - lastHoldWipeAt < HOLD_POST_WIPE_PAUSE_MS;
     if (
       !recentlyHoldWiped &&
       !isExcluded(host, exclude) &&
@@ -4621,6 +4725,7 @@ async function runScheduledTick() {
       if (result?.ok) {
         botHoldStrikes = Math.max(0, botHoldStrikes - 1);
         holdWipeStreak = 0;
+        holdWipeSuspendedUntil = 0;
         resetHoldDeadEndStrikes();
         const count = await getRunCount();
         // Periodic fresh Chrome fingerprint (companion quit+reopen) — before soft pause
@@ -4829,9 +4934,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await rememberBotClear(msg.host, msg.strategy);
       }
 
-      // During post-wipe cool, ignore spam from content script (prevents wipe thrash).
-      if (Date.now() - lastHoldWipeAt < HOLD_POST_WIPE_PAUSE_MS) {
-        sendResponse({ ok: true, cooled: true });
+      // Never wipe from content-script during autoRun — was freezing runCount.
+      // Fill tick owns hold; content script only instruments.
+      if (holdWipeIsSuspended() || Date.now() - lastHoldWipeAt < HOLD_POST_WIPE_PAUSE_MS) {
+        sendResponse({ ok: true, cooled: true, suspended: holdWipeIsSuspended() });
+        return;
+      }
+      const settingsLive = await getSettings();
+      if (settingsLive.autoRun) {
+        sendResponse({ ok: true, deferred: true, autoRunOwnsHold: true });
         return;
       }
 
@@ -4960,6 +5071,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         runCount,
         botHold: hold,
         holdStats,
+        holdWipeSuspendedUntil,
         cdp: { geo: USE_CDP_GEO, hold: USE_CDP_HOLD, clicks: USE_CDP_CLICKS },
         botLearned: learned.length,
         commentCadence: {

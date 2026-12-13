@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.40",
-  "description": "Chrome: prevent Press & Hold — no CDP/false wipe; 1/min; 45s post-wipe; streak cool 120s; holdStats.",
+  "version": "1.9.42",
+  "description": "Chrome: break hold-wipe loop — suspend wipe after 2; never wipe open sign form; fill through.",
   "permissions": [
     "storage",
     "tabs",
