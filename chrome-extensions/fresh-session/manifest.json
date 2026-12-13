@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.34",
-  "description": "Chrome: pre-cycle change.org wipe; Press & Hold wipe-first; periodic fresh Chrome every 25 runs via companion.",
+  "version": "1.9.35",
+  "description": "Chrome: ~4 fills/min target; pre-cycle fast wipe; Press & Hold wipe-first; periodic fresh Chrome via companion.",
   "permissions": [
     "storage",
     "tabs",

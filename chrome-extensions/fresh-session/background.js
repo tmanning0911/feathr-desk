@@ -4,13 +4,15 @@ const ALARM_NAME = "freshSessionEvery1m";
 const HOLD_WATCH_ALARM = "freshSessionHoldWatch";
 const COMMENT_CADENCE_ALARM = "freshSessionCommentCadence";
 /**
- * Chrome alarms can't fire faster than ~1/min, so each tick runs this many cycles.
- * Realistic ceiling: ~2/min sustained (cycle is ~20–35s with Places).
- * 3/min only works when address verify hits first try; higher → holds/challenges.
+ * Chrome alarms ~1/min floor; each tick runs this many cycles back-to-back.
+ * Target ~4/min when verify is clean; wipe-first hold escape kept (no 45s CDP).
+ * Pre-cycle uses fast cookie wipe so cycles stay short enough for 4/min.
  */
-const RUNS_PER_MINUTE = 2;
-/** Pause between back-to-back cycles (gives Places / verify modal time to finish). */
-const GAP_BETWEEN_RUNS_MS = 2500;
+const RUNS_PER_MINUTE = 4;
+/** Pause between back-to-back cycles (Places / verify need a beat). */
+const GAP_BETWEEN_RUNS_MS = 1200;
+/** Re-arm alarm sooner than 1m so we can sustain ~4/min across ticks. */
+const TICK_REARM_MS = 15000;
 /** How long to wait for the "Verify your address" modal to appear. */
 const VERIFY_APPEAR_MS = 12000;
 const VERIFY_POLL_MS = 500;
@@ -41,7 +43,7 @@ const HOLD_QUICK_CLEAR_MS = 8000;
 /** Debounce duplicate restart POSTs from the service worker. */
 const RESTART_REQUEST_COOLDOWN_MS = 90000;
 /** Debounce wipe-escape so hold watch + fill don't double-wipe. */
-const HOLD_WIPE_COOLDOWN_MS = 8000;
+const HOLD_WIPE_COOLDOWN_MS = 4000;
 /**
  * Periodic full Chrome quit+reopen (via companion) so fingerprint/session isn't sticky.
  * ~25 successful fills ≈ 12–20 min at 2/min when hold is rare.
@@ -206,8 +208,8 @@ async function escapeHoldWithWipe(tabId, formUrl, origin, reason) {
   if (tabId != null) {
     try {
       await chrome.tabs.update(tabId, { url: targetUrl });
-      await waitForTabComplete(tabId, 25000);
-      await sleep(900);
+      await waitForTabComplete(tabId, 20000);
+      await sleep(400);
     } catch {
       /* tab may be gone */
     }
@@ -280,8 +282,8 @@ function resetHoldDeadEndStrikes() {
 }
 
 /**
- * Hard wipe change.org cookies/storage + land on petition before a fill cycle.
- * Primary hold prevention — cleaner than waiting for PRESS & HOLD.
+ * Wipe change.org cookies/storage + land on petition before every fill cycle.
+ * Uses fast cookie wipe (hold escape still does hard wipe) so ~4/min stays feasible.
  */
 async function prepChangeOrgCycle(tabId, origin, formUrl) {
   const targetUrl =
@@ -291,26 +293,40 @@ async function prepChangeOrgCycle(tabId, origin, formUrl) {
   const wipeOriginUrl = origin || "https://www.change.org";
   let wipe = null;
   try {
-    wipe = await wipeOrigin(wipeOriginUrl, { tabId: tabId || undefined });
-  } catch {
+    wipe = await wipeOriginFast(wipeOriginUrl);
+  } catch (err) {
     try {
-      wipe = await wipeOriginFast(wipeOriginUrl);
-    } catch (err) {
-      wipe = { ok: false, error: String(err?.message || err) };
+      wipe = await wipeOrigin(wipeOriginUrl, { tabId: tabId || undefined });
+    } catch (err2) {
+      wipe = { ok: false, error: String(err2?.message || err2 || err) };
     }
   }
   if (tabId != null) {
+    let alreadyHome = false;
     try {
-      await navigateHomeClean(tabId, targetUrl);
-      await sleep(600);
+      const tab = await chrome.tabs.get(tabId);
+      const u = String(tab?.url || "");
+      alreadyHome =
+        /change\.org\/p\/tell-mayor-smyth/i.test(u) &&
+        !/\/psf\/|promote_or_share/i.test(u);
     } catch {
+      /* navigate */
+    }
+    if (!alreadyHome) {
       try {
-        await chrome.tabs.update(tabId, { url: targetUrl });
-        await waitForTabComplete(tabId, 25000);
-        await sleep(600);
+        await navigateHomeClean(tabId, targetUrl);
+        await sleep(250);
       } catch {
-        /* ignore */
+        try {
+          await chrome.tabs.update(tabId, { url: targetUrl });
+          await waitForTabComplete(tabId, 20000);
+          await sleep(250);
+        } catch {
+          /* ignore */
+        }
       }
+    } else {
+      await sleep(150);
     }
   }
   await chrome.storage.session.set({
@@ -321,7 +337,7 @@ async function prepChangeOrgCycle(tabId, origin, formUrl) {
           hard: !!wipe.hard,
           fast: !!wipe.fast,
           cookiesRemoved: wipe.cookiesRemoved || 0,
-          via: wipe.via || "prep-cycle",
+          via: wipe.via || "prep-cycle-fast",
           error: wipe.error || null
         }
       : null,
@@ -3646,9 +3662,14 @@ async function fillSubmitResetTab(
 
     await recoverPageIfNeeded(tab.id, formUrl);
 
-    // Pre-cycle hard wipe every time on change.org (not only when hold appears).
+    // Pre-cycle cookie wipe every time on change.org (skip if hold-wipe just ran).
     let prepWipe = null;
-    if (!isExcluded(host, exclude) && /change\.org/i.test(String(host || origin || ""))) {
+    const recentlyHoldWiped = Date.now() - lastHoldWipeAt < HOLD_WIPE_COOLDOWN_MS;
+    if (
+      !recentlyHoldWiped &&
+      !isExcluded(host, exclude) &&
+      /change\.org/i.test(String(host || origin || ""))
+    ) {
       try {
         prepWipe = await prepChangeOrgCycle(tab.id, origin, formUrl || NORWALK_PETITION_HOME);
       } catch {
@@ -3994,13 +4015,26 @@ async function syncAutoRun(settings) {
   const runCount = await getRunCount();
   updateBadge(settings, runCount);
   if (settings.autoRun) {
+    // Period + near-term fire so we can sustain ~4/min (alarms alone are ~1/min).
     await chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+    try {
+      await chrome.alarms.create(`${ALARM_NAME}Soon`, {
+        when: Date.now() + 2000
+      });
+    } catch {
+      /* ignore */
+    }
     await setKeepAwake(!!settings.keepAwake);
     // Parallel Press & Hold watcher — runs alongside fill ticks
     await scheduleHoldWatch();
     companionHeartbeat("autoRun-on", true).catch(() => {});
   } else {
     await chrome.alarms.clear(ALARM_NAME);
+    try {
+      await chrome.alarms.clear(`${ALARM_NAME}Soon`);
+    } catch {
+      /* ignore */
+    }
     await clearHoldWatch();
     await setKeepAwake(false);
     companionHeartbeat("autoRun-off", false).catch(() => {});
@@ -4202,11 +4236,20 @@ async function runScheduledTick() {
     }
   } finally {
     tickRunning = false;
+    // Re-arm soon so rate isn't capped at one alarm/minute.
+    getSettings()
+      .then((s) => {
+        if (!s.autoRun) return null;
+        return chrome.alarms.create(`${ALARM_NAME}Soon`, {
+          when: Date.now() + TICK_REARM_MS
+        });
+      })
+      .catch(() => {});
   }
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === ALARM_NAME) {
+  if (alarm.name === ALARM_NAME || alarm.name === `${ALARM_NAME}Soon`) {
     runScheduledTick().catch(() => {});
     return;
   }
