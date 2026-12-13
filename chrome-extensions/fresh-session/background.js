@@ -122,14 +122,25 @@ async function companionHeartbeat(reason, armed) {
   });
 }
 
+/** Quick companion liveness check (GET /health). */
+async function companionIsUp() {
+  const res = await companionFetch("/health");
+  return !!(res?.ok && (res.json?.ok !== false || res.json?.service));
+}
+
 /**
  * Ask companion to quit Chrome cleanly, clear stuck change.org cookies, relaunch.
  * Sets resumeAfterRestart so enable-autorun / onStartup brings the cycle back.
+ * If companion is down / restart fails, restores autoRun so we don't strand the loop.
  */
 async function requestBrowserRestart(reason, { force = false } = {}) {
   const why = String(reason || "stop");
+  let priorAutoRun = true;
+  let priorTabId = null;
   try {
     const settings = await getSettings();
+    priorAutoRun = !!settings.autoRun;
+    priorTabId = settings.autoRunTabId ?? null;
     if (!force && settings.restartOnStop === false) {
       return { ok: false, skipped: true, reason: "restartOnStop-disabled" };
     }
@@ -140,6 +151,22 @@ async function requestBrowserRestart(reason, { force = false } = {}) {
     if (!force && now - lastRestartRequestAt < RESTART_REQUEST_COOLDOWN_MS) {
       return { ok: false, skipped: true, reason: "cooldown" };
     }
+
+    // Don't turn autoRun off if companion can't relaunch us.
+    if (!(await companionIsUp())) {
+      await chrome.storage.session.set({
+        lastRunAt: now,
+        lastRunOk: false,
+        lastRunError: `Companion down — skipped Chrome restart (${why}); keeping auto-run`
+      });
+      try {
+        await wipeOrigin("https://www.change.org");
+      } catch {
+        /* ignore */
+      }
+      return { ok: false, skipped: true, reason: "companion-down", companionDown: true };
+    }
+
     lastRestartRequestAt = now;
 
     await chrome.storage.sync.set({
@@ -163,9 +190,42 @@ async function requestBrowserRestart(reason, { force = false } = {}) {
     }
     await companionHeartbeat(why, false);
     const res = await companionFetch("/restart", { reason: why, t: now });
-    return { ok: !!res?.ok, companion: res, reason: why };
+    if (!res?.ok) {
+      // Companion rejected / timed out — restore auto-run so we don't sit idle.
+      await chrome.storage.sync.set({
+        autoRun: priorAutoRun !== false,
+        autoRunTabId: priorTabId,
+        resumeAfterRestart: false
+      });
+      await syncAutoRun({
+        ...(await getSettings()),
+        autoRun: priorAutoRun !== false,
+        autoRunTabId: priorTabId
+      });
+      await chrome.storage.session.set({
+        lastRunAt: Date.now(),
+        lastRunOk: false,
+        lastRunError: `Companion restart failed — restored auto-run (${why})`
+      });
+      return { ok: false, companion: res, reason: why, restoredAutoRun: true };
+    }
+    return { ok: true, companion: res, reason: why };
   } catch (err) {
-    return { ok: false, error: String(err?.message || err), reason: why };
+    try {
+      await chrome.storage.sync.set({
+        autoRun: priorAutoRun !== false,
+        autoRunTabId: priorTabId,
+        resumeAfterRestart: false
+      });
+      await syncAutoRun({
+        ...(await getSettings()),
+        autoRun: priorAutoRun !== false,
+        autoRunTabId: priorTabId
+      });
+    } catch {
+      /* ignore restore errors */
+    }
+    return { ok: false, error: String(err?.message || err), reason: why, restoredAutoRun: true };
   }
 }
 
@@ -362,6 +422,7 @@ async function maybePeriodicFreshChrome(runCount) {
   if (now - Number(lastFreshChromeAt || 0) < FRESH_CHROME_MIN_INTERVAL_MS) {
     return { ok: false, skipped: true, reason: "min-interval" };
   }
+  // Mark attempt time even if companion is down (avoid hammering every tick).
   await chrome.storage.session.set({
     lastFreshChromeAt: now,
     lastRunAt: now,
@@ -370,6 +431,10 @@ async function maybePeriodicFreshChrome(runCount) {
   });
   // force bypasses short cooldown; min-interval already guards thrash
   const res = await requestBrowserRestart("periodic-fresh-session", { force: true });
+  // companion-down / failed restore → keep cycling (hard wipe already attempted)
+  if (res?.skipped || res?.restoredAutoRun || !res?.ok) {
+    return { ok: false, skipped: true, periodic: true, runCount: n, ...res };
+  }
   return { ...res, periodic: true, runCount: n };
 }
 
@@ -4198,7 +4263,8 @@ async function runScheduledTick() {
         // Periodic fresh Chrome fingerprint (companion quit+reopen) — before soft pause
         try {
           const fresh = await maybePeriodicFreshChrome(count);
-          if (fresh?.ok || fresh?.periodic) {
+          // Only stop the tick when companion actually accepted a relaunch.
+          if (fresh?.ok && !fresh?.skipped) {
             break;
           }
         } catch {
