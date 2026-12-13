@@ -4,16 +4,16 @@ const ALARM_NAME = "freshSessionEvery1m";
 const HOLD_WATCH_ALARM = "freshSessionHoldWatch";
 const COMMENT_CADENCE_ALARM = "freshSessionCommentCadence";
 /**
- * Rate: push throughput without CDP or hold-wipe thrash.
- * Hold-wipe suspend + sign-form guard stay on. Target ~2–3 fills/min when clear.
+ * Locked stable rate (Ryan): ~1–2 fills/min sustained. No CDP. No 6/min thrash.
+ * Hold-wipe suspend + sign-form guard stay on.
  */
-const RUNS_PER_MINUTE = 3;
+const RUNS_PER_MINUTE = 2;
 /** Pause between back-to-back cycles (Places / verify need a beat). */
-const GAP_BETWEEN_RUNS_MS = 3500;
-/** Re-arm alarm — snappier while hold-wipe circuit breaker is active. */
-const TICK_REARM_MS = 20000;
+const GAP_BETWEEN_RUNS_MS = 5000;
+/** Re-arm alarm — stable cadence that held ~1.5/min without hold thrash. */
+const TICK_REARM_MS = 28000;
 /** Skip prep wipe if we already wiped recently (saves ~2–5s/cycle). */
-const PREP_WIPE_MIN_INTERVAL_MS = 20000;
+const PREP_WIPE_MIN_INTERVAL_MS = 25000;
 let lastPrepWipeAt = 0;
 /** After a real hold wipe, sit cold before the next fill (prevention, not thrash). */
 const HOLD_POST_WIPE_PAUSE_MS = 45000;
@@ -67,12 +67,12 @@ const VERIFY_POLL_MS = 350;
 const GATEWAY_BACKOFF_MS = [8000, 15000, 30000];
 /** Escalating holds when bot / challenge / rate-limit signals appear (NOT for Press & Hold). */
 const BOT_HOLD_MS = [90000, 180000, 300000, 480000];
-/** Soft pause every N fills (kept rare so 3×/min stays snappy). */
+/** Soft pause every N fills (kept rare). */
 const SOFT_HOLD_EVERY = 60;
 const SOFT_HOLD_MS_MIN = 20000;
 const SOFT_HOLD_MS_MAX = 40000;
 /** How often to re-check for Press & Hold while auto-run is on. */
-const HOLD_WATCH_MS = 3500;
+const HOLD_WATCH_MS = 5000;
 /** Local companion (LaunchAgent) — quit+relaunch Chrome when auto-run stops/sticks. */
 const RESTART_HOOK_BASE = "http://127.0.0.1:8766";
 /**

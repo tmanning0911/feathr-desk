@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.44",
-  "description": "Chrome: ~2–3+/min — 3/tick, 20s rearm, faster verify waits; companion KeepAlive; no CDP.",
+  "version": "1.9.46",
+  "description": "Chrome: locked stable ~1–2/min — CDP off, hold-wipe guards, companion KeepAlive.",
   "permissions": [
     "storage",
     "tabs",
