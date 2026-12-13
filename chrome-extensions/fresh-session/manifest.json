@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.47",
-  "description": "Chrome: multi-hour uptime — soft periodic refresh (no quit strand), watchdog resume+heartbeat, ~1–2/min.",
+  "version": "1.9.48",
+  "description": "Chrome: minimize hold — 1/tick ~1.2/min, rare prep wipe, 90s post-hold cool; CDP off; soft wipe.",
   "permissions": [
     "storage",
     "tabs",

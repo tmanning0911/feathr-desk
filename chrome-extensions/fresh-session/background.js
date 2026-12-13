@@ -4,24 +4,24 @@ const ALARM_NAME = "freshSessionEvery1m";
 const HOLD_WATCH_ALARM = "freshSessionHoldWatch";
 const COMMENT_CADENCE_ALARM = "freshSessionCommentCadence";
 /**
- * Locked stable rate (Ryan): ~1–2 fills/min sustained. No CDP. No 6/min thrash.
- * Hold-wipe suspend + sign-form guard stay on.
+ * Hold-minimizing stable rate (Ryan): ~1–1.5/min (still in 1–2 band).
+ * CDP off. Soft wipe only. Fewer prep wipes + longer cools cut hold episodes.
  */
-const RUNS_PER_MINUTE = 2;
+const RUNS_PER_MINUTE = 1;
 /** Pause between back-to-back cycles (Places / verify need a beat). */
-const GAP_BETWEEN_RUNS_MS = 5000;
-/** Re-arm alarm — stable cadence that held ~1.5/min without hold thrash. */
-const TICK_REARM_MS = 28000;
-/** Skip prep wipe if we already wiped recently (saves ~2–5s/cycle). */
-const PREP_WIPE_MIN_INTERVAL_MS = 25000;
+const GAP_BETWEEN_RUNS_MS = 8000;
+/** Re-arm — cooler cadence to keep HUMAN/PX from re-firing. */
+const TICK_REARM_MS = 40000;
+/** Prep wipe rarely — cookie churn was heating hold rate (~0.27/cycle). */
+const PREP_WIPE_MIN_INTERVAL_MS = 120000;
 let lastPrepWipeAt = 0;
 /** After a real hold wipe, sit cold before the next fill (prevention, not thrash). */
-const HOLD_POST_WIPE_PAUSE_MS = 45000;
+const HOLD_POST_WIPE_PAUSE_MS = 90000;
 /** Unique hold “episode” if no prior seen within this window (polls debounce). */
-const HOLD_EPISODE_GAP_MS = 30000;
+const HOLD_EPISODE_GAP_MS = 45000;
 /** After this many hold wipes in one SW life, take a long cool-down (IP heat). */
-const HOLD_WIPE_STREAK_COOL_AFTER = 3;
-const HOLD_WIPE_STREAK_COOL_MS = 120000;
+const HOLD_WIPE_STREAK_COOL_AFTER = 2;
+const HOLD_WIPE_STREAK_COOL_MS = 180000;
 let holdWipeStreak = 0;
 /**
  * Circuit breaker: after this many hold wipes without a successful fill,
@@ -67,12 +67,12 @@ const VERIFY_POLL_MS = 350;
 const GATEWAY_BACKOFF_MS = [8000, 15000, 30000];
 /** Escalating holds when bot / challenge / rate-limit signals appear (NOT for Press & Hold). */
 const BOT_HOLD_MS = [90000, 180000, 300000, 480000];
-/** Soft pause every N fills (kept rare). */
-const SOFT_HOLD_EVERY = 60;
-const SOFT_HOLD_MS_MIN = 20000;
-const SOFT_HOLD_MS_MAX = 40000;
+/** Soft pause more often — breaks automation rhythm that summons hold. */
+const SOFT_HOLD_EVERY = 20;
+const SOFT_HOLD_MS_MIN = 25000;
+const SOFT_HOLD_MS_MAX = 45000;
 /** How often to re-check for Press & Hold while auto-run is on. */
-const HOLD_WATCH_MS = 5000;
+const HOLD_WATCH_MS = 10000;
 /** Local companion (LaunchAgent) — quit+relaunch Chrome when auto-run stops/sticks. */
 const RESTART_HOOK_BASE = "http://127.0.0.1:8766";
 /**
