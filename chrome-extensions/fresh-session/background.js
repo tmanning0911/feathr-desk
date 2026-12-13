@@ -5,23 +5,23 @@ const HOLD_WATCH_ALARM = "freshSessionHoldWatch";
 const COMMENT_CADENCE_ALARM = "freshSessionCommentCadence";
 /**
  * Hold-minimizing stable rate (Ryan): ~1–1.5/min (still in 1–2 band).
- * CDP off. Soft wipe only. Fewer prep wipes + longer cools cut hold episodes.
+ * CDP off. Soft wipe only on *confirmed* Press & Hold. No quit strand.
  */
 const RUNS_PER_MINUTE = 1;
 /** Pause between back-to-back cycles (Places / verify need a beat). */
 const GAP_BETWEEN_RUNS_MS = 8000;
-/** Re-arm — cooler cadence to keep HUMAN/PX from re-firing. */
-const TICK_REARM_MS = 40000;
-/** Prep wipe rarely — cookie churn was heating hold rate (~0.27/cycle). */
-const PREP_WIPE_MIN_INTERVAL_MS = 120000;
+/** Re-arm — cooler cadence (~1.3/min) to keep HUMAN/PX from re-firing. */
+const TICK_REARM_MS = 45000;
+/** Prep wipe rarely — cookie churn heats hold rate. */
+const PREP_WIPE_MIN_INTERVAL_MS = 180000;
 let lastPrepWipeAt = 0;
 /** After a real hold wipe, sit cold before the next fill (prevention, not thrash). */
-const HOLD_POST_WIPE_PAUSE_MS = 90000;
+const HOLD_POST_WIPE_PAUSE_MS = 120000;
 /** Unique hold “episode” if no prior seen within this window (polls debounce). */
-const HOLD_EPISODE_GAP_MS = 45000;
+const HOLD_EPISODE_GAP_MS = 60000;
 /** After this many hold wipes in one SW life, take a long cool-down (IP heat). */
 const HOLD_WIPE_STREAK_COOL_AFTER = 2;
-const HOLD_WIPE_STREAK_COOL_MS = 180000;
+const HOLD_WIPE_STREAK_COOL_MS = 240000;
 let holdWipeStreak = 0;
 /**
  * Circuit breaker: after this many hold wipes without a successful fill,
@@ -67,19 +67,23 @@ const VERIFY_POLL_MS = 350;
 const GATEWAY_BACKOFF_MS = [8000, 15000, 30000];
 /** Escalating holds when bot / challenge / rate-limit signals appear (NOT for Press & Hold). */
 const BOT_HOLD_MS = [90000, 180000, 300000, 480000];
-/** Soft pause more often — breaks automation rhythm that summons hold. */
-const SOFT_HOLD_EVERY = 20;
-const SOFT_HOLD_MS_MIN = 25000;
-const SOFT_HOLD_MS_MAX = 45000;
+/** Soft pause — breaks automation rhythm without killing ~1–2/min. */
+const SOFT_HOLD_EVERY = 25;
+const SOFT_HOLD_MS_MIN = 20000;
+const SOFT_HOLD_MS_MAX = 35000;
 /** How often to re-check for Press & Hold while auto-run is on. */
-const HOLD_WATCH_MS = 10000;
+const HOLD_WATCH_MS = 20000;
 /** Local companion (LaunchAgent) — quit+relaunch Chrome when auto-run stops/sticks. */
 const RESTART_HOOK_BASE = "http://127.0.0.1:8766";
 /**
  * Press & Hold is session/cookie-tied on Change.org. Completing it is slow and flaky;
- * wipe+reload usually avoids the widget. Only restart Chrome after many failed wipes.
+ * wipe+reload usually avoids the widget. NEVER quit Chrome from hold-dead-end
+ * (quit stranded autoRun for hours). Soft-cool + suspend wipes instead.
  */
-const HOLD_DEAD_END_RESTART_AFTER = 24;
+const HOLD_DEAD_END_RESTART_AFTER = Number.POSITIVE_INFINITY;
+/** After this many wipe escapes, take a soft cool (no Chrome quit). */
+const HOLD_DEAD_END_SOFT_COOL_AFTER = 8;
+const HOLD_DEAD_END_SOFT_COOL_MS = 180000;
 /**
  * Trusted-hold rounds before wipe. 0 = wipe immediately (Change.org hold is
  * session-tied; completing it stalls auto-run for 45s+ and still fails often).
@@ -359,8 +363,8 @@ async function escapeHoldWithWipe(tabId, formUrl, origin, reason) {
 }
 
 /**
- * After wipe escapes fail repeatedly, optionally restart Chrome.
- * Prefer wipe+retry; restart is last resort to avoid thrash.
+ * After wipe escapes fail repeatedly: soft cool + suspend (never quit Chrome).
+ * Quit stranded Work/FreshSessionChrome autoRun for hours.
  */
 async function noteHoldDeadEnd(detail, { tabId, formUrl, origin } = {}) {
   // Always try wipe+reload first — do not sit on the hold widget.
@@ -382,13 +386,17 @@ async function noteHoldDeadEnd(detail, { tabId, formUrl, origin } = {}) {
     lastRunOk: false,
     lastRunError:
       detail ||
-      `Press & Hold wipe-escape (${holdDeadEndStrikes}/${HOLD_DEAD_END_RESTART_AFTER})`
+      `Press & Hold wipe-escape (${holdDeadEndStrikes}/${HOLD_DEAD_END_SOFT_COOL_AFTER})`
   });
 
-  if (holdDeadEndStrikes >= HOLD_DEAD_END_RESTART_AFTER) {
+  if (holdDeadEndStrikes >= HOLD_DEAD_END_SOFT_COOL_AFTER) {
     holdDeadEndStrikes = 0;
-    await requestBrowserRestart("hold-dead-end");
-    return { restarted: true, escaped };
+    await suspendHoldWipes("hold-dead-end-soft-cool");
+    await startBotHold(
+      "Hold dead-end soft cool (no quit)",
+      HOLD_DEAD_END_SOFT_COOL_MS
+    );
+    return { restarted: false, softCooled: true, escaped };
   }
   return { restarted: false, escaped };
 }
@@ -2626,15 +2634,8 @@ async function ensureNoHoldChallenge(tabId, host) {
     /* ignore */
   }
 
-  if (!needsClear) {
-    try {
-      const loc = await locateHoldForCdp(tabId, HOLD_QUICK_CLEAR_MS);
-      if (loc?.found) needsClear = true;
-    } catch {
-      /* ignore */
-    }
-  }
-
+  // Do NOT use locateHoldForCdp here — it false-positives on generic
+  // captcha/challenge HTML and causes wipe thrash → more real holds.
   if (!needsClear) return { ok: true, cleared: false };
 
   holdClearRunning = true;
@@ -4290,10 +4291,15 @@ async function fillSubmitResetTab(
       // waitHoldClearThenReady already wiped when reason=hold-wiped; only count strikes / rare restart
       let dead = { restarted: false, escaped: preHold.wipe || null };
       if (preHold.reason === "hold-wiped") {
-        if (holdDeadEndStrikes >= HOLD_DEAD_END_RESTART_AFTER) {
+        holdDeadEndStrikes += 1;
+        if (holdDeadEndStrikes >= HOLD_DEAD_END_SOFT_COOL_AFTER) {
           holdDeadEndStrikes = 0;
-          await requestBrowserRestart("hold-dead-end");
-          dead = { restarted: true, escaped: preHold.wipe || null };
+          await suspendHoldWipes("hold-wiped-soft-cool");
+          await startBotHold(
+            "Hold wipe streak soft cool (no quit)",
+            HOLD_DEAD_END_SOFT_COOL_MS
+          );
+          dead = { restarted: false, softCooled: true, escaped: preHold.wipe || null };
         }
       } else {
         dead = await noteHoldDeadEnd("Press & Hold still up — wipe+reload escape", {
