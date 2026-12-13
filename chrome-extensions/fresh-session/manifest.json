@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.42",
-  "description": "Chrome: break hold-wipe loop — suspend wipe after 2; never wipe open sign form; fill through.",
+  "version": "1.9.44",
+  "description": "Chrome: ~2–3+/min — 3/tick, 20s rearm, faster verify waits; companion KeepAlive; no CDP.",
   "permissions": [
     "storage",
     "tabs",

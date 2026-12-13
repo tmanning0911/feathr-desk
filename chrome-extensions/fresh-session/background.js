@@ -4,16 +4,17 @@ const ALARM_NAME = "freshSessionEvery1m";
 const HOLD_WATCH_ALARM = "freshSessionHoldWatch";
 const COMMENT_CADENCE_ALARM = "freshSessionCommentCadence";
 /**
- * Rate tuned to PREVENT HUMAN/PX Press & Hold, not maximize throughput.
- * Root causes (instrumented): (1) chrome.debugger CDP → green banner, (2) wipe
- * thrash from false “challenge” + fast retry, (3) high fill rate on sticky IP.
- * Target ~1 fill/min sustained; wipe-first remains escape hatch only.
+ * Rate: push throughput without CDP or hold-wipe thrash.
+ * Hold-wipe suspend + sign-form guard stay on. Target ~2–3 fills/min when clear.
  */
-const RUNS_PER_MINUTE = 1;
+const RUNS_PER_MINUTE = 3;
 /** Pause between back-to-back cycles (Places / verify need a beat). */
-const GAP_BETWEEN_RUNS_MS = 10000;
-/** Re-arm alarm — cooler than hold-inducing burst cadence. */
-const TICK_REARM_MS = 45000;
+const GAP_BETWEEN_RUNS_MS = 3500;
+/** Re-arm alarm — snappier while hold-wipe circuit breaker is active. */
+const TICK_REARM_MS = 20000;
+/** Skip prep wipe if we already wiped recently (saves ~2–5s/cycle). */
+const PREP_WIPE_MIN_INTERVAL_MS = 20000;
+let lastPrepWipeAt = 0;
 /** After a real hold wipe, sit cold before the next fill (prevention, not thrash). */
 const HOLD_POST_WIPE_PAUSE_MS = 45000;
 /** Unique hold “episode” if no prior seen within this window (polls debounce). */
@@ -60,8 +61,8 @@ const USE_CDP_HOLD = false;
  */
 const USE_CDP_CLICKS = false;
 /** How long to wait for the "Verify your address" modal to appear. */
-const VERIFY_APPEAR_MS = 12000;
-const VERIFY_POLL_MS = 500;
+const VERIFY_APPEAR_MS = 7000;
+const VERIFY_POLL_MS = 350;
 /** Extra wait when we hit 502 / Bad Gateway / Cloudflare. */
 const GATEWAY_BACKOFF_MS = [8000, 15000, 30000];
 /** Escalating holds when bot / challenge / rate-limit signals appear (NOT for Press & Hold). */
@@ -515,19 +516,30 @@ async function prepChangeOrgCycle(tabId, origin, formUrl) {
     normalizeFormUrl(NORWALK_PETITION_HOME) ||
     "https://www.change.org";
   const wipeOriginUrl = origin || "https://www.change.org";
+  const now = Date.now();
+  const skipWipe =
+    now - lastPrepWipeAt < PREP_WIPE_MIN_INTERVAL_MS ||
+    now - lastHoldWipeAt < HOLD_POST_WIPE_PAUSE_MS ||
+    holdWipeIsSuspended();
   let wipe = null;
-  try {
-    wipe = await withTimeout(wipeOriginFast(wipeOriginUrl), 8000, "prep-wipe-fast");
-  } catch (err) {
+  if (!skipWipe) {
     try {
-      wipe = await withTimeout(
-        wipeOrigin(wipeOriginUrl, { tabId: tabId || undefined }),
-        12000,
-        "prep-wipe-hard"
-      );
-    } catch (err2) {
-      wipe = { ok: false, error: String(err2?.message || err2 || err) };
+      wipe = await withTimeout(wipeOriginFast(wipeOriginUrl), 6000, "prep-wipe-fast");
+      lastPrepWipeAt = Date.now();
+    } catch (err) {
+      try {
+        wipe = await withTimeout(
+          wipeOrigin(wipeOriginUrl, { tabId: tabId || undefined }),
+          10000,
+          "prep-wipe-hard"
+        );
+        lastPrepWipeAt = Date.now();
+      } catch (err2) {
+        wipe = { ok: false, error: String(err2?.message || err2 || err) };
+      }
     }
+  } else {
+    wipe = { ok: true, skipped: true, via: "prep-skipped-recent" };
   }
   if (tabId != null) {
     let alreadyHome = false;
@@ -542,19 +554,17 @@ async function prepChangeOrgCycle(tabId, origin, formUrl) {
     }
     if (!alreadyHome) {
       try {
-        await navigateHomeClean(tabId, targetUrl);
-        await sleep(250);
+        await withTimeout(navigateHomeClean(tabId, targetUrl), 12000, "prep-nav");
+        await sleep(150);
       } catch {
         try {
           await chrome.tabs.update(tabId, { url: targetUrl });
-          await waitForTabComplete(tabId, 20000);
-          await sleep(250);
+          await waitForTabComplete(tabId, 12000);
+          await sleep(150);
         } catch {
           /* ignore */
         }
       }
-    } else {
-      await sleep(150);
     }
   }
   await chrome.storage.session.set({
@@ -564,6 +574,7 @@ async function prepChangeOrgCycle(tabId, origin, formUrl) {
           verified: !!wipe.verified,
           hard: !!wipe.hard,
           fast: !!wipe.fast,
+          skipped: !!wipe.skipped,
           cookiesRemoved: wipe.cookiesRemoved || 0,
           via: wipe.via || "prep-cycle-fast",
           error: wipe.error || null
@@ -571,7 +582,7 @@ async function prepChangeOrgCycle(tabId, origin, formUrl) {
       : null,
     lastRunError: `Pre-cycle wipe (${wipe?.via || "done"}) — starting fill`
   });
-  return { ok: true, wipe, formUrl: targetUrl };
+  return { ok: true, wipe, formUrl: targetUrl, skippedWipe: !!skipWipe };
 }
 
 /**
@@ -4188,13 +4199,13 @@ async function fillSubmitResetTab(
     const fillResult = await withHardRefreshRetry(tab.id, formUrl, () =>
       applyLocationToPage(tab.id, identity)
     );
-    await sleep(800);
+    await sleep(400);
 
     // 1a) Change.org guest: yellow Continue under name/email (must click before address/sign)
     let guestContinue = null;
     if (await pageHasSignFormContinue(tab.id)) {
       guestContinue = await trustedClickSignFormContinue(tab.id);
-      await sleep(1000);
+      await sleep(600);
       if (!guestContinue.ok && (await pageHasSignFormContinue(tab.id))) {
         await chrome.storage.session.set({
           lastRunAt: Date.now(),
@@ -4234,10 +4245,10 @@ async function fillSubmitResetTab(
           host
         };
       }
-      await sleep(500);
+      await sleep(300);
     } else {
       // Short wait in case verify mounts after Continue
-      await sleep(1200);
+      await sleep(700);
       if (await pageHasVerifyAddress(tab.id)) {
         verifyResult = await completeAddressVerification(tab.id, identity);
       } else {
