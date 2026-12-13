@@ -92,12 +92,14 @@ const RESTART_REQUEST_COOLDOWN_MS = 90000;
 /** Debounce wipe-escape so hold watch + fill don't double-wipe. */
 const HOLD_WIPE_COOLDOWN_MS = 4000;
 /**
- * Periodic full Chrome quit+reopen (via companion) so fingerprint/session isn't sticky.
- * ~25 successful fills ≈ 12–20 min at 2/min when hold is rare.
+ * Periodic session refresh (SOFT wipe only — not full Chrome quit).
+ * Full quit stranded Work-profile autoRun: companion only relaunches
+ * FreshSessionChrome while Work kept autoRun=false for hours.
+ * Soft wipe every ~N fills; min interval keeps multi-hour runs stable.
  */
-const FRESH_CHROME_EVERY_N_RUNS = 25;
-/** Floor between periodic fresh-Chrome restarts (avoids restart thrash). */
-const FRESH_CHROME_MIN_INTERVAL_MS = 12 * 60 * 1000;
+const FRESH_CHROME_EVERY_N_RUNS = 90;
+/** Floor between periodic soft session refreshes (~1.5h). */
+const FRESH_CHROME_MIN_INTERVAL_MS = 90 * 60 * 1000;
 let lastHoldWipeAt = 0;
 
 let tickRunning = false;
@@ -586,8 +588,9 @@ async function prepChangeOrgCycle(tabId, origin, formUrl) {
 }
 
 /**
- * Every N successful runs, ask companion to quit+relaunch Chrome (fresh fingerprint).
- * Keeps wipe-first hold escape; this is the sticky-session breaker.
+ * Every N successful runs: soft wipe + stay in-process (multi-hour uptime).
+ * Do NOT quit Chrome here — that set autoRun=false on Work while companion
+ * only relaunched dedicated profile → hours of stranded idle.
  */
 async function maybePeriodicFreshChrome(runCount) {
   const n = Number(runCount) || 0;
@@ -601,20 +604,23 @@ async function maybePeriodicFreshChrome(runCount) {
   if (now - Number(lastFreshChromeAt || 0) < FRESH_CHROME_MIN_INTERVAL_MS) {
     return { ok: false, skipped: true, reason: "min-interval" };
   }
-  // Mark attempt time even if companion is down (avoid hammering every tick).
   await chrome.storage.session.set({
     lastFreshChromeAt: now,
     lastRunAt: now,
     lastRunOk: true,
-    lastRunError: `Periodic fresh Chrome after ${n} runs — companion relaunch`
+    lastRunError: `Periodic soft session refresh after ${n} runs (no Chrome quit)`
   });
-  // force bypasses short cooldown; min-interval already guards thrash
-  const res = await requestBrowserRestart("periodic-fresh-session", { force: true });
-  // companion-down / failed restore → keep cycling (hard wipe already attempted)
-  if (res?.skipped || res?.restoredAutoRun || !res?.ok) {
-    return { ok: false, skipped: true, periodic: true, runCount: n, ...res };
+  try {
+    await wipeOriginFast("https://www.change.org");
+  } catch {
+    try {
+      await wipeOrigin("https://www.change.org");
+    } catch {
+      /* ignore */
+    }
   }
-  return { ...res, periodic: true, runCount: n };
+  // Keep autoRun armed; do not break the tick.
+  return { ok: true, soft: true, skippedRestart: true, periodic: true, runCount: n };
 }
 
 /** Prefer the live Norwalk petition tab for auto-run after reload/startup. */
@@ -728,16 +734,19 @@ chrome.runtime.onStartup.addListener(async () => {
 
 /**
  * MV3 SW can die mid-tick; on every wake re-arm alarms and kick if autoRun is on.
- * Prevents "autoRun=true but frozen lastRunAt" strand.
+ * Also recovers resumeAfterRestart so a companion relaunch can't leave autoRun=false.
  */
 async function restoreAutoRunAfterSwWake() {
   try {
     const settings = await getSettings();
-    if (!settings.autoRun) return { ok: false, reason: "autoRun-off" };
+    const flags = await chrome.storage.sync.get({ resumeAfterRestart: false });
+    if (!settings.autoRun && !flags.resumeAfterRestart) {
+      return { ok: false, reason: "autoRun-off" };
+    }
     tickRunning = false;
     holdClearRunning = false;
-    await syncAutoRun(settings);
     await ensurePetitionAutoRun();
+    await companionHeartbeat("sw-wake", true);
     runScheduledTick().catch(() => {});
     return { ok: true };
   } catch (err) {
@@ -759,7 +768,16 @@ async function scheduleAutoRunWatchdog() {
 async function runAutoRunWatchdog() {
   try {
     const settings = await getSettings();
+    const flags = await chrome.storage.sync.get({ resumeAfterRestart: false });
+    // Recover stranded autoRun=false after a restart request that never resumed.
+    if (!settings.autoRun && flags.resumeAfterRestart) {
+      await ensurePetitionAutoRun();
+      await companionHeartbeat("watchdog-resume", true);
+      return;
+    }
     if (!settings.autoRun) return;
+    // Keep companion stall-watch armed for multi-hour runs.
+    await companionHeartbeat("watchdog", true);
     // Hung tick (e.g. debugger/wipe) — unlock even if lastRunAt was recently touched.
     const tickAge = tickStartedAt ? Date.now() - tickStartedAt : 0;
     if (tickRunning && tickAge > TICK_STALE_MS) {
@@ -784,11 +802,16 @@ async function runAutoRunWatchdog() {
     });
     tickRunning = false;
     holdClearRunning = false;
-    await syncAutoRun(settings);
+    await ensurePetitionAutoRun();
     runScheduledTick().catch(() => {});
   } finally {
     const live = await getSettings().catch(() => ({ autoRun: false }));
-    if (live.autoRun) scheduleAutoRunWatchdog().catch(() => {});
+    const flags = await chrome.storage.sync
+      .get({ resumeAfterRestart: false })
+      .catch(() => ({ resumeAfterRestart: false }));
+    if (live.autoRun || flags.resumeAfterRestart) {
+      scheduleAutoRunWatchdog().catch(() => {});
+    }
   }
 }
 
@@ -4739,15 +4762,15 @@ async function runScheduledTick() {
         holdWipeSuspendedUntil = 0;
         resetHoldDeadEndStrikes();
         const count = await getRunCount();
-        // Periodic fresh Chrome fingerprint (companion quit+reopen) — before soft pause
+        // Periodic soft session refresh (no Chrome quit) — keep tick running.
         try {
           const fresh = await maybePeriodicFreshChrome(count);
-          // Only stop the tick when companion actually accepted a relaunch.
-          if (fresh?.ok && !fresh?.skipped) {
+          // Only break if a real browser relaunch was accepted (legacy / dead-end path).
+          if (fresh?.ok && !fresh?.skipped && !fresh?.soft && !fresh?.skippedRestart) {
             break;
           }
         } catch {
-          /* companion may be down — keep cycling with wipe-first */
+          /* keep cycling */
         }
         if (count > 0 && count % SOFT_HOLD_EVERY === 0) {
           const softMs = randBetween(SOFT_HOLD_MS_MIN, SOFT_HOLD_MS_MAX);
