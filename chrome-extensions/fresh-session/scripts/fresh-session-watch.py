@@ -23,6 +23,7 @@ EXT_DIR = Path("/Users/taylormanning/Gmail Manager/chrome-extensions/fresh-sessi
 RELAUNCH = EXT_DIR / "scripts" / "fresh-session-relaunch.sh"
 STATE_PATH = Path("/tmp/fresh-session-watch-state.json")
 LOG_PATH = Path("/tmp/fresh-session-watch.log")
+PROBE_PATH = Path("/tmp/fresh-session-probe.json")
 
 MIN_RESTART_GAP_SEC = 120
 STALL_SEC = 180
@@ -156,11 +157,30 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/state":
             self._send(200, {"ok": True, "state": _state})
             return
+        if path == "/probe":
+            try:
+                payload = json.loads(PROBE_PATH.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                payload = None
+            self._send(200, {"ok": True, "probe": payload})
+            return
         self._send(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         data = self._read_json()
+
+        if path == "/probe":
+            payload = dict(data or {})
+            payload["received_at"] = time.time()
+            try:
+                PROBE_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            except OSError as e:
+                self._send(500, {"ok": False, "error": str(e)})
+                return
+            log(f"probe saved ip={payload.get('ip')} runCount={payload.get('runCount')}")
+            self._send(200, {"ok": True, "saved": True})
+            return
 
         if path == "/heartbeat":
             armed = data.get("armed")

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.30",
-  "description": "Chrome: CT fills; paced comment cadence (~10/8h); Press & Hold clear; restart-on-stop via local companion.",
+  "version": "1.9.49",
+  "description": "Chrome: minimize hold — ~1.3/min, wipe only confirmed Press&Hold, no quit strand; CDP off.",
   "permissions": [
     "storage",
     "tabs",

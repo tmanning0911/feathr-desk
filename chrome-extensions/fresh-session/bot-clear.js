@@ -554,6 +554,8 @@
     const title = (document.title || "").trim();
     const text = (document.body?.innerText || "").slice(0, 4000);
     const blob = `${title}\n${text}`;
+    // Do NOT match bare "before we continue" — Change.org marketing copy
+    // false-triggers wipe loops on a clean sign form (runCount stuck).
     return (
       /press\s*(&|and)?\s*hold/i.test(blob) ||
       /hold to verify/i.test(blob) ||
@@ -561,9 +563,30 @@
       /confirm you are\s*(a\s*)?human/i.test(blob) ||
       /\bbold\s*hold\b/i.test(blob) ||
       /keep holding/i.test(blob) ||
-      /before we continue/i.test(blob) ||
       INTERNET_BOT_CHALLENGE_RE.test(blob)
     );
+  }
+
+  /** Visible guest sign form = page is fillable; do not treat as hold. */
+  function pageHasOpenSignForm() {
+    try {
+      const inputs = [...document.querySelectorAll("input")].filter((el) => {
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden") return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= 40 && r.height >= 12;
+      });
+      const blob = (el) =>
+        `${el.name || ""} ${el.id || ""} ${el.placeholder || ""} ${el.getAttribute("aria-label") || ""} ${el.autocomplete || ""}`;
+      const hasFirst = inputs.some((i) => /first/i.test(blob(i)));
+      const hasLast = inputs.some((i) => /last/i.test(blob(i)));
+      const hasEmail = inputs.some(
+        (i) => i.type === "email" || /email/i.test(blob(i))
+      );
+      return (hasFirst && hasLast) || (hasEmail && (hasFirst || hasLast));
+    } catch {
+      return false;
+    }
   }
 
   function pageStillChallenged() {
@@ -970,6 +993,8 @@
   async function maybeAutoHold() {
     if (watchBusy) return;
     if (Date.now() - lastAutoHoldAt < AUTO_HOLD_COOLDOWN_MS) return;
+    // Clean sign form open → never ping background (was freezing runCount via wipe).
+    if (pageHasOpenSignForm() && !pageHasHoldChallengeText()) return;
     const hasText = pageHasHoldChallengeText();
     const targets = findHoldTargets().filter((t) => t.score >= 80);
     if (!hasText && !targets.length) return;
