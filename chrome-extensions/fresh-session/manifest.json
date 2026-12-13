@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.36",
-  "description": "Chrome: ~4 fills/min; wipe-first hold; periodic fresh Chrome only if companion up (never strand autoRun).",
+  "version": "1.9.37",
+  "description": "Chrome: autoRun stall watchdog + SW wake restore; wipe-first hold; never strand ticks.",
   "permissions": [
     "storage",
     "tabs",

@@ -54,11 +54,18 @@ const FRESH_CHROME_MIN_INTERVAL_MS = 12 * 60 * 1000;
 let lastHoldWipeAt = 0;
 
 let tickRunning = false;
+let tickStartedAt = 0;
+/** Force-unlock a hung tick so autoRun can't strand forever. */
+const TICK_STALE_MS = 75000;
 let gatewayStrikes = 0;
 let botHoldStrikes = 0;
 let holdClearRunning = false;
+let holdClearStartedAt = 0;
 let holdDeadEndStrikes = 0;
 let lastRestartRequestAt = 0;
+const AUTO_RUN_WATCHDOG_ALARM = "freshSessionAutoRunWatchdog";
+/** If autoRun on but no progress this long, re-arm + kick a tick. */
+const AUTO_RUN_STALL_MS = 90000;
 /** Session flag: comment-cadence (or similar) paused auto-run on purpose — don't relaunch. */
 let suppressBrowserRestart = false;
 
@@ -353,10 +360,14 @@ async function prepChangeOrgCycle(tabId, origin, formUrl) {
   const wipeOriginUrl = origin || "https://www.change.org";
   let wipe = null;
   try {
-    wipe = await wipeOriginFast(wipeOriginUrl);
+    wipe = await withTimeout(wipeOriginFast(wipeOriginUrl), 8000, "prep-wipe-fast");
   } catch (err) {
     try {
-      wipe = await wipeOrigin(wipeOriginUrl, { tabId: tabId || undefined });
+      wipe = await withTimeout(
+        wipeOrigin(wipeOriginUrl, { tabId: tabId || undefined }),
+        12000,
+        "prep-wipe-hard"
+      );
     } catch (err2) {
       wipe = { ok: false, error: String(err2?.message || err2 || err) };
     }
@@ -541,11 +552,94 @@ chrome.runtime.onStartup.addListener(async () => {
   }
   await syncAutoRun(settings);
   const syncFlags = await chrome.storage.sync.get({ resumeAfterRestart: false });
-  // After companion relaunch (or cold start with auto-run off), re-pin petition.
-  if (!settings.autoRun || syncFlags.resumeAfterRestart) {
+  // Always re-pin when auto-run should be on (SW wake / companion relaunch).
+  if (settings.autoRun || syncFlags.resumeAfterRestart) {
     await ensurePetitionAutoRun();
   }
 });
+
+/**
+ * MV3 SW can die mid-tick; on every wake re-arm alarms and kick if autoRun is on.
+ * Prevents "autoRun=true but frozen lastRunAt" strand.
+ */
+async function restoreAutoRunAfterSwWake() {
+  try {
+    const settings = await getSettings();
+    if (!settings.autoRun) return { ok: false, reason: "autoRun-off" };
+    tickRunning = false;
+    holdClearRunning = false;
+    await syncAutoRun(settings);
+    await ensurePetitionAutoRun();
+    runScheduledTick().catch(() => {});
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+async function scheduleAutoRunWatchdog() {
+  try {
+    // One-shot every ~25s (periodInMinutes alone is too coarse for hung ticks).
+    await chrome.alarms.create(AUTO_RUN_WATCHDOG_ALARM, {
+      when: Date.now() + 25000
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
+async function runAutoRunWatchdog() {
+  try {
+    const settings = await getSettings();
+    if (!settings.autoRun) return;
+    // Hung tick (e.g. debugger/wipe) — unlock even if lastRunAt was recently touched.
+    const tickAge = tickStartedAt ? Date.now() - tickStartedAt : 0;
+    if (tickRunning && tickAge > TICK_STALE_MS) {
+      tickRunning = false;
+      holdClearRunning = false;
+      await chrome.storage.session.set({
+        lastRunAt: Date.now(),
+        lastRunOk: false,
+        lastRunError: `Tick hung ${Math.round(tickAge / 1000)}s — force unlock + retry`
+      });
+      await syncAutoRun(settings);
+      runScheduledTick().catch(() => {});
+      return;
+    }
+    const { lastRunAt = 0 } = await chrome.storage.session.get({ lastRunAt: 0 });
+    const stall = Date.now() - Number(lastRunAt || 0);
+    if (lastRunAt && stall < AUTO_RUN_STALL_MS) return;
+    await chrome.storage.session.set({
+      lastRunAt: Date.now(),
+      lastRunOk: false,
+      lastRunError: `Auto-run stall watchdog (${Math.round(stall / 1000)}s) — re-arming tick`
+    });
+    tickRunning = false;
+    holdClearRunning = false;
+    await syncAutoRun(settings);
+    runScheduledTick().catch(() => {});
+  } finally {
+    const live = await getSettings().catch(() => ({ autoRun: false }));
+    if (live.autoRun) scheduleAutoRunWatchdog().catch(() => {});
+  }
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`timeout:${label || "op"}:${ms}`)),
+        ms
+      );
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
+// Boot path (reload / idle wake) — not only onInstalled/onStartup.
+restoreAutoRunAfterSwWake().catch(() => {});
+scheduleAutoRunWatchdog().catch(() => {});
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "sync" && (changes.autoWipe || changes.autoRun)) {
@@ -2421,33 +2515,39 @@ async function attachDebuggerGeo(tabId, identity) {
   const accuracy = 50;
   const target = { tabId };
   try {
-    try {
-      await chrome.debugger.attach(target, "1.3");
-    } catch (err) {
-      const msg = String(err?.message || err);
-      if (!/already attached/i.test(msg)) {
-        /* continue; may already be attached */
-      }
-    }
-    await chrome.debugger.sendCommand(target, "Emulation.setGeolocationOverride", {
-      latitude,
-      longitude,
-      accuracy
-    });
-    try {
-      await chrome.debugger.sendCommand(target, "Emulation.setTimezoneOverride", {
-        timezoneId: "America/New_York"
-      });
-    } catch {
-      /* ignore */
-    }
-    try {
-      await chrome.debugger.sendCommand(target, "Emulation.setLocaleOverride", {
-        locale: "en-US"
-      });
-    } catch {
-      /* ignore */
-    }
+    await withTimeout(
+      (async () => {
+        try {
+          await chrome.debugger.attach(target, "1.3");
+        } catch (err) {
+          const msg = String(err?.message || err);
+          if (!/already attached/i.test(msg)) {
+            /* may already be attached */
+          }
+        }
+        await chrome.debugger.sendCommand(target, "Emulation.setGeolocationOverride", {
+          latitude,
+          longitude,
+          accuracy
+        });
+        try {
+          await chrome.debugger.sendCommand(target, "Emulation.setTimezoneOverride", {
+            timezoneId: "America/New_York"
+          });
+        } catch {
+          /* ignore */
+        }
+        try {
+          await chrome.debugger.sendCommand(target, "Emulation.setLocaleOverride", {
+            locale: "en-US"
+          });
+        } catch {
+          /* ignore */
+        }
+      })(),
+      6000,
+      "debugger-geo"
+    );
     return {
       ok: true,
       latitude,
@@ -2558,8 +2658,8 @@ async function injectGeo(tabId, identity) {
 }
 
 async function applyLocationToPage(tabId, identity) {
-  await injectGeo(tabId, identity);
-  await injectFill(tabId);
+  await withTimeout(injectGeo(tabId, identity), 10000, "inject-geo");
+  await withTimeout(injectFill(tabId), 8000, "inject-fill");
 
   // Change.org: click location, fill, wait, fill again (fields mount after click)
   const run = async () => {
@@ -2575,12 +2675,12 @@ async function applyLocationToPage(tabId, identity) {
     });
   };
 
-  await run();
-  await sleep(900);
-  await injectFill(tabId);
-  await run();
-  await sleep(700);
-  const fill = await sendFill(tabId, identity);
+  await withTimeout(run(), 15000, "fill-pass-1");
+  await sleep(500);
+  await withTimeout(injectFill(tabId), 8000, "inject-fill-2");
+  await withTimeout(run(), 15000, "fill-pass-2");
+  await sleep(400);
+  const fill = await withTimeout(sendFill(tabId, identity), 15000, "send-fill");
   // Full verify wait happens in fillSubmitResetTab (completeAddressVerification)
   return { ...fill };
 }
@@ -4089,6 +4189,7 @@ async function syncAutoRun(settings) {
     } catch {
       /* ignore */
     }
+    await scheduleAutoRunWatchdog();
     await setKeepAwake(!!settings.keepAwake);
     // Parallel Press & Hold watcher — runs alongside fill ticks
     await scheduleHoldWatch();
@@ -4100,6 +4201,11 @@ async function syncAutoRun(settings) {
     } catch {
       /* ignore */
     }
+    try {
+      await chrome.alarms.clear(AUTO_RUN_WATCHDOG_ALARM);
+    } catch {
+      /* ignore */
+    }
     await clearHoldWatch();
     await setKeepAwake(false);
     companionHeartbeat("autoRun-off", false).catch(() => {});
@@ -4107,8 +4213,16 @@ async function syncAutoRun(settings) {
 }
 
 async function runScheduledTick() {
-  if (tickRunning) return;
+  if (tickRunning) {
+    if (tickStartedAt && Date.now() - tickStartedAt > TICK_STALE_MS) {
+      tickRunning = false;
+      holdClearRunning = false;
+    } else {
+      return;
+    }
+  }
   tickRunning = true;
+  tickStartedAt = Date.now();
   try {
     const settings = await getSettings();
     if (!settings.autoRun) return;
@@ -4317,6 +4431,10 @@ async function runScheduledTick() {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME || alarm.name === `${ALARM_NAME}Soon`) {
     runScheduledTick().catch(() => {});
+    return;
+  }
+  if (alarm.name === AUTO_RUN_WATCHDOG_ALARM) {
+    runAutoRunWatchdog().catch(() => {});
     return;
   }
   if (alarm.name === HOLD_WATCH_ALARM) {
