@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.37",
-  "description": "Chrome: autoRun stall watchdog + SW wake restore; wipe-first hold; never strand ticks.",
+  "version": "1.9.40",
+  "description": "Chrome: prevent Press & Hold — no CDP/false wipe; 1/min; 45s post-wipe; streak cool 120s; holdStats.",
   "permissions": [
     "storage",
     "tabs",

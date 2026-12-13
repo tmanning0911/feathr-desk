@@ -1,72 +1,59 @@
 #!/bin/zsh
-# Quit Google Chrome cleanly, clear stuck change.org site state, relaunch fresh.
-# Used by fresh-session-watch.py when auto-run stops / gets stuck.
+# Quit ONLY the dedicated Fresh Session Chrome instance, clear change.org cookies
+# in that profile, and relaunch it. Leaves the normal Work Chrome alone.
 set -euo pipefail
 
-EXT_ID="logokmckaihjdjamicbocbmjgilpbfgc"
-EXT_DIR="/Users/taylormanning/Gmail Manager/chrome-extensions/fresh-session"
-PETITION_URL="https://www.change.org/p/tell-mayor-smyth-and-the-city-of-norwalk-to-invest-4-million-in-children-s-mental-health"
-ENABLE_URL="chrome-extension://${EXT_ID}/enable-autorun.html"
-CHROME_APP="/Applications/Google Chrome.app"
-CHROME_BIN="${CHROME_APP}/Contents/MacOS/Google Chrome"
-PROFILE_DIR="${HOME}/Library/Application Support/Google/Chrome"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=fresh-session-chrome-env.sh
+source "${SCRIPT_DIR}/fresh-session-chrome-env.sh"
+
+EXT_ID="${FRESH_SESSION_EXT_ID}"
+EXT_DIR="${FRESH_SESSION_EXT_DIR}"
+PETITION_URL="${FRESH_SESSION_PETITION_URL}"
+ENABLE_URL="${FRESH_SESSION_ENABLE_URL}"
+CHROME_BIN="${FRESH_SESSION_CHROME_BIN}"
+PROFILE_DIR="${FRESH_SESSION_USER_DATA_DIR}"
 COOKIES_DB="${PROFILE_DIR}/Default/Cookies"
+DEBUG_PORT="${FRESH_SESSION_DEBUG_PORT}"
 LOG_DIR="/tmp"
 LOG="${LOG_DIR}/fresh-session-relaunch.log"
 REASON="${1:-manual}"
 DRY_RUN="${FRESH_SESSION_RELAUNCH_DRY_RUN:-0}"
 
-mkdir -p "${LOG_DIR}"
+mkdir -p "${LOG_DIR}" "${PROFILE_DIR}"
 ts() { date '+%Y-%m-%d %H:%M:%S %Z'; }
 log() { echo "$(ts) $*" | tee -a "${LOG}"; }
 
-log "relaunch begin reason=${REASON} dry_run=${DRY_RUN}"
+log "relaunch begin reason=${REASON} dry_run=${DRY_RUN} profile=${PROFILE_DIR}"
 
-chrome_pids() {
-  pgrep -x "Google Chrome" 2>/dev/null || true
+# Only PIDs whose argv mentions our dedicated --user-data-dir=...
+dedicated_chrome_pids() {
+  pgrep -f -- "--user-data-dir=${PROFILE_DIR}" 2>/dev/null || true
 }
 
-wait_chrome_gone() {
+wait_dedicated_gone() {
   local i=0
   while (( i < 60 )); do
     local pids
-    pids="$(chrome_pids)"
-    if [[ -z "${pids}" ]]; then
-      # Also wait briefly for helper orphans tied to a dead browser
-      sleep 1
-      pids="$(chrome_pids)"
-      [[ -z "${pids}" ]] && return 0
-    fi
+    pids="$(dedicated_chrome_pids)"
+    [[ -z "${pids}" ]] && return 0
     sleep 1
     i=$((i + 1))
   done
   return 1
 }
 
-kill_chrome_orphans() {
-  # Main browser first, then leftover Helpers that can keep Cookies locked.
+kill_dedicated() {
   local pids
-  pids="$(chrome_pids)"
+  pids="$(dedicated_chrome_pids)"
   if [[ -n "${pids}" ]]; then
-    log "force-terminating leftover Google Chrome pids: ${pids}"
+    log "terminating FreshSessionChrome pids: ${pids}"
     kill ${pids} 2>/dev/null || true
     sleep 2
-    pids="$(chrome_pids)"
+    pids="$(dedicated_chrome_pids)"
     if [[ -n "${pids}" ]]; then
-      log "SIGKILL leftover Google Chrome pids: ${pids}"
+      log "SIGKILL FreshSessionChrome pids: ${pids}"
       kill -9 ${pids} 2>/dev/null || true
-    fi
-  fi
-  # Helpers (GPU/renderer) sometimes outlive the main process and hold DB locks.
-  local helpers
-  helpers="$(pgrep -f 'Google Chrome Helper' 2>/dev/null || true)"
-  if [[ -n "${helpers}" ]]; then
-    log "terminating leftover Chrome Helper pids"
-    kill ${helpers} 2>/dev/null || true
-    sleep 1
-    helpers="$(pgrep -f 'Google Chrome Helper' 2>/dev/null || true)"
-    if [[ -n "${helpers}" ]]; then
-      kill -9 ${helpers} 2>/dev/null || true
     fi
   fi
 }
@@ -74,14 +61,13 @@ kill_chrome_orphans() {
 clear_change_org_cookies() {
   local db="${COOKIES_DB}"
   if [[ ! -f "${db}" ]]; then
-    log "cookies db missing — skip clear"
+    log "cookies db missing — skip clear (${db})"
     return 0
   fi
   if ! command -v sqlite3 >/dev/null 2>&1; then
     log "sqlite3 missing — skip cookie clear"
     return 0
   fi
-  # Chrome must be fully quit before touching Cookies — retry while WAL unlocks.
   local before after attempt
   before="?"
   for attempt in 1 2 3 4 5 6 7 8; do
@@ -89,6 +75,8 @@ clear_change_org_cookies() {
     if sqlite3 "${db}" "DELETE FROM cookies WHERE host_key LIKE '%change.org%';" 2>/dev/null; then
       after="$(sqlite3 "${db}" "SELECT COUNT(*) FROM cookies WHERE host_key LIKE '%change.org%';" 2>/dev/null || echo "?")"
       log "cleared change.org cookies: before=${before} after=${after} attempt=${attempt}"
+      # Also wipe Local Storage folder for change.org origins if present
+      rm -rf "${PROFILE_DIR}/Default/Local Storage/leveldb" 2>/dev/null || true
       return 0
     fi
     log "cookie db locked — retry ${attempt}/8"
@@ -99,29 +87,25 @@ clear_change_org_cookies() {
 }
 
 if [[ "${DRY_RUN}" == "1" ]]; then
-  log "DRY RUN — would quit Chrome, clear change.org cookies, relaunch with petition + enable-autorun"
+  log "DRY RUN — would quit FreshSessionChrome only, clear cookies, relaunch dedicated"
   exit 0
 fi
 
-# 1) Quit cleanly via AppleScript (lets Chrome flush profile)
-if pgrep -x "Google Chrome" >/dev/null 2>&1; then
-  log "asking Google Chrome to quit"
-  osascript -e 'tell application "Google Chrome" to quit' >/dev/null 2>&1 || true
-  if ! wait_chrome_gone; then
-    log "Chrome still alive after quit wait — cleaning orphans"
-    kill_chrome_orphans
-    wait_chrome_gone || log "WARNING: Chrome may still be partially running"
-  fi
+# 1) Quit dedicated instance only (Work Chrome stays up)
+if dedicated_chrome_pids >/dev/null && [[ -n "$(dedicated_chrome_pids)" ]]; then
+  log "asking dedicated Chrome to quit (osascript best-effort + kill)"
+  # Prefer SIGTERM on dedicated PIDs — AppleScript quit would hit ALL Chromes.
+  kill_dedicated
+  wait_dedicated_gone || log "WARNING: dedicated Chrome may still be partially running"
 else
-  log "Chrome was not running"
+  log "dedicated FreshSessionChrome was not running"
 fi
 
-# Extra settle so Cookies DB unlocks
 sleep 2
-kill_chrome_orphans
-sleep 2
-# Wait until nothing has the Cookies DB open (best-effort)
-if command -v lsof >/dev/null 2>&1; then
+kill_dedicated
+sleep 1
+
+if command -v lsof >/dev/null 2>&1 && [[ -f "${COOKIES_DB}" ]]; then
   wait_i=0
   while (( wait_i < 10 )); do
     if ! lsof "${COOKIES_DB}" >/dev/null 2>&1; then
@@ -133,30 +117,22 @@ if command -v lsof >/dev/null 2>&1; then
   done
 fi
 
-# 2) Clear stuck site cookies for change.org
+# 2) Clear stuck site cookies in dedicated profile
 clear_change_org_cookies
 
-# 3) Relaunch Chrome with a clean window: petition + autorun enable page
+# 3) Relaunch dedicated Chrome only
 if [[ ! -x "${CHROME_BIN}" ]]; then
   log "ERROR: Chrome binary missing at ${CHROME_BIN}"
   exit 1
 fi
 
-log "launching Chrome (fresh window)"
-# --new-window avoids attaching to a zombie session; profile stays Default so the unpacked extension loads.
-open -a "Google Chrome" --args --new-window "${PETITION_URL}" "${ENABLE_URL}"
-
-# Wait until Chrome is up, then poke enable-autorun once more in case first load raced extension SW
-sleep 5
-if pgrep -x "Google Chrome" >/dev/null 2>&1; then
-  log "Chrome is up — opening enable-autorun again"
-  open -a "Google Chrome" "${ENABLE_URL}"
-else
-  log "ERROR: Chrome failed to stay up after relaunch"
+# No remote-debugging-port by default — open CDP is a PX bot fingerprint.
+log "launching dedicated Fresh Session Chrome via start script (CDP off unless FRESH_SESSION_ENABLE_CDP=1)"
+if ! "${SCRIPT_DIR}/start-fresh-session-chrome.sh"; then
+  log "ERROR: dedicated Chrome failed to stay up after relaunch"
   exit 1
 fi
 
-# Final orphan check — helpers are fine; duplicate main browsers are not expected here
-main_count="$(pgrep -x "Google Chrome" 2>/dev/null | wc -l | tr -d ' ')"
-log "relaunch done reason=${REASON} main_chrome_pids=${main_count}"
+main_count="$(dedicated_chrome_pids | wc -l | tr -d ' ')"
+log "relaunch done reason=${REASON} dedicated_pids=${main_count} (Work Chrome untouched)"
 exit 0

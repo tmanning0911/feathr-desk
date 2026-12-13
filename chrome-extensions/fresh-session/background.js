@@ -4,15 +4,38 @@ const ALARM_NAME = "freshSessionEvery1m";
 const HOLD_WATCH_ALARM = "freshSessionHoldWatch";
 const COMMENT_CADENCE_ALARM = "freshSessionCommentCadence";
 /**
- * Chrome alarms ~1/min floor; each tick runs this many cycles back-to-back.
- * Target ~4/min when verify is clean; wipe-first hold escape kept (no 45s CDP).
- * Pre-cycle uses fast cookie wipe so cycles stay short enough for 4/min.
+ * Rate tuned to PREVENT HUMAN/PX Press & Hold, not maximize throughput.
+ * Root causes (instrumented): (1) chrome.debugger CDP → green banner, (2) wipe
+ * thrash from false “challenge” + fast retry, (3) high fill rate on sticky IP.
+ * Target ~1 fill/min sustained; wipe-first remains escape hatch only.
  */
-const RUNS_PER_MINUTE = 4;
+const RUNS_PER_MINUTE = 1;
 /** Pause between back-to-back cycles (Places / verify need a beat). */
-const GAP_BETWEEN_RUNS_MS = 1200;
-/** Re-arm alarm sooner than 1m so we can sustain ~4/min across ticks. */
-const TICK_REARM_MS = 15000;
+const GAP_BETWEEN_RUNS_MS = 10000;
+/** Re-arm alarm — cooler than hold-inducing burst cadence. */
+const TICK_REARM_MS = 45000;
+/** After a real hold wipe, sit cold before the next fill (prevention, not thrash). */
+const HOLD_POST_WIPE_PAUSE_MS = 45000;
+/** Unique hold “episode” if no prior seen within this window (polls debounce). */
+const HOLD_EPISODE_GAP_MS = 30000;
+/** After this many hold wipes in one SW life, take a long cool-down (IP heat). */
+const HOLD_WIPE_STREAK_COOL_AFTER = 3;
+const HOLD_WIPE_STREAK_COOL_MS = 120000;
+let holdWipeStreak = 0;
+/**
+ * NEVER attach chrome.debugger for geo on the hot path.
+ * CDP leaves the green “started debugging this browser” banner and is a
+ * strong HUMAN/PX automation signal — primary cause of Press & Hold.
+ */
+const USE_CDP_GEO = false;
+/** Never use CDP mouse/touch to “solve” hold — wipe+reload instead. */
+const USE_CDP_HOLD = false;
+/**
+ * Avoid CDP Input.dispatchMouseEvent for Continue/Sign clicks.
+ * Continuous debugger attach was lighting the green banner every cycle → holds.
+ * Fall back to in-page .click() / fill helpers.
+ */
+const USE_CDP_CLICKS = false;
 /** How long to wait for the "Verify your address" modal to appear. */
 const VERIFY_APPEAR_MS = 12000;
 const VERIFY_POLL_MS = 500;
@@ -346,6 +369,117 @@ async function noteHoldDeadEnd(detail, { tabId, formUrl, origin } = {}) {
 
 function resetHoldDeadEndStrikes() {
   holdDeadEndStrikes = 0;
+}
+
+/**
+ * Instrument Press & Hold appearances so we can prove prevention (not just wipe).
+ * `episodes` = unique hold popups (debounced); `polls` = raw detections.
+ */
+async function noteHoldSeen(trigger, extra = {}) {
+  const now = Date.now();
+  const cur = await chrome.storage.session.get({
+    holdStats: {
+      seen: 0,
+      episodes: 0,
+      polls: 0,
+      wiped: 0,
+      byTrigger: {},
+      lastSeenAt: 0,
+      lastTrigger: null,
+      windowStartedAt: now,
+      cyclesSinceHold: 0,
+      cyclesTotal: 0,
+      debuggerAttachedAtSeen: 0
+    }
+  });
+  const hs = cur.holdStats || {};
+  const by = { ...(hs.byTrigger || {}) };
+  const key = String(trigger || "unknown").slice(0, 64);
+  by[key] = (by[key] || 0) + 1;
+  let debuggerAttached = false;
+  try {
+    const targets = (await chrome.debugger.getTargets?.()) || [];
+    debuggerAttached = targets.some((t) => t.attached && t.tabId != null);
+  } catch {
+    debuggerAttached = !!extra.debuggerAttached;
+  }
+  const last = hs.lastSeenAt || 0;
+  const isNewEpisode = !last || now - last >= HOLD_EPISODE_GAP_MS;
+  const next = {
+    seen: (hs.episodes || hs.seen || 0) + (isNewEpisode ? 1 : 0),
+    episodes: (hs.episodes || hs.seen || 0) + (isNewEpisode ? 1 : 0),
+    polls: (hs.polls || 0) + 1,
+    wiped: hs.wiped || 0,
+    byTrigger: by,
+    lastSeenAt: now,
+    lastTrigger: key,
+    windowStartedAt: hs.windowStartedAt || now,
+    cyclesSinceHold: isNewEpisode ? 0 : hs.cyclesSinceHold || 0,
+    cyclesTotal: hs.cyclesTotal || 0,
+    debuggerAttachedAtSeen:
+      (hs.debuggerAttachedAtSeen || 0) + (debuggerAttached && isNewEpisode ? 1 : 0),
+    lastExtra: {
+      ...extra,
+      debuggerAttached,
+      isNewEpisode,
+      at: now
+    }
+  };
+  await chrome.storage.session.set({ holdStats: next });
+  return next;
+}
+
+async function noteHoldWiped() {
+  const cur = await chrome.storage.session.get({ holdStats: null });
+  if (!cur.holdStats) return;
+  await chrome.storage.session.set({
+    holdStats: { ...cur.holdStats, wiped: (cur.holdStats.wiped || 0) + 1 }
+  });
+}
+
+async function noteCycleCompleted(ok) {
+  const cur = await chrome.storage.session.get({
+    holdStats: {
+      seen: 0,
+      episodes: 0,
+      polls: 0,
+      wiped: 0,
+      byTrigger: {},
+      lastSeenAt: 0,
+      lastTrigger: null,
+      windowStartedAt: Date.now(),
+      cyclesSinceHold: 0,
+      cyclesTotal: 0,
+      debuggerAttachedAtSeen: 0
+    }
+  });
+  const hs = cur.holdStats || {};
+  await chrome.storage.session.set({
+    holdStats: {
+      ...hs,
+      cyclesTotal: (hs.cyclesTotal || 0) + 1,
+      cyclesSinceHold: (hs.cyclesSinceHold || 0) + 1,
+      lastCycleOk: !!ok,
+      lastCycleAt: Date.now()
+    }
+  });
+}
+
+async function getHoldStats() {
+  const { holdStats } = await chrome.storage.session.get({ holdStats: null });
+  return holdStats || {
+    seen: 0,
+    episodes: 0,
+    polls: 0,
+    wiped: 0,
+    byTrigger: {},
+    lastSeenAt: 0,
+    lastTrigger: null,
+    windowStartedAt: Date.now(),
+    cyclesSinceHold: 0,
+    cyclesTotal: 0,
+    debuggerAttachedAtSeen: 0
+  };
 }
 
 /**
@@ -2224,12 +2358,16 @@ async function clearBotOnTab(tabId, host, { holdMs, skipTrustedHold = false } = 
   await injectBotClear(tabId);
   const memory = await getBotClearMemory(host);
   const preferredHold = holdMs || 90000;
-  // Wipe-first mode: never start a long CDP press from short/zero budgets.
+  // Prevention: CDP Input.dispatch* is itself a hold trigger — never use on hot path.
   if (
+    !USE_CDP_HOLD ||
     skipTrustedHold ||
     (Number.isFinite(Number(holdMs)) && Number(holdMs) > 0 && Number(holdMs) < 30000)
   ) {
     const health = await inspectPageHealth(tabId);
+    if (health.holdBtn || isHoldChallengeHealth(health)) {
+      await noteHoldSeen("clearBot-skip-cdp", { holdBtn: !!health.holdBtn });
+    }
     return {
       ok: false,
       cleared: false,
@@ -2407,8 +2545,8 @@ async function clearBotOnTab(tabId, host, { holdMs, skipTrustedHold = false } = 
 }
 
 /**
- * While auto-run is on: if Press & Hold / challenge is visible, clear it now.
- * Does NOT pause the whole auto-run with a long cool-down.
+ * While auto-run is on: if real Press & Hold is visible, wipe+reload.
+ * Do NOT treat generic page “challenge”/captcha HTML as hold (false wipe thrash).
  */
 async function ensureNoHoldChallenge(tabId, host) {
   if (!tabId || holdClearRunning) return { ok: true, skipped: true };
@@ -2416,7 +2554,7 @@ async function ensureNoHoldChallenge(tabId, host) {
   let needsClear = false;
   try {
     const health = await inspectPageHealth(tabId);
-    if (health.holdBtn || health.reason === "challenge") needsClear = true;
+    if (health.holdBtn || isHoldChallengeHealth(health)) needsClear = true;
   } catch {
     /* ignore */
   }
@@ -2570,14 +2708,23 @@ async function detachDebuggerGeo(tabId) {
 
 async function injectGeo(tabId, identity) {
   await setGeoSpoof(identity);
-  // Primary: Chrome debugger geolocation (reliable)
-  const dbg = await attachDebuggerGeo(tabId, identity);
+  // Prefer page-world patch ONLY — CDP debugger is a HUMAN/PX hold trigger.
+  let dbg = { ok: false, method: "skipped-cdp", skipped: true };
+  if (USE_CDP_GEO) {
+    dbg = await attachDebuggerGeo(tabId, identity);
+  } else {
+    // Ensure we are not left attached from an older build.
+    try {
+      await detachDebuggerGeo(tabId);
+    } catch {
+      /* ignore */
+    }
+  }
 
   const latitude = identity?.latitude ?? 41.1176;
   const longitude = identity?.longitude ?? -73.4082;
   const city = identity?.city || "Norwalk";
 
-  // Secondary: page-world patch (backup)
   try {
     await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
@@ -2783,6 +2930,8 @@ async function inspectPageHealth(tabId) {
           /error code:\s*5\d\d/i.test(blob) ||
           /cf-error|cloudflare/i.test(title) ||
           (/Attention Required/i.test(title) && /cloudflare/i.test(blob));
+        // Prefer hold-specific copy. Bare /captcha/ matches Change.org marketing
+        // HTML and caused false wipe thrash → more real Press & Hold.
         const challenge =
           /Just a moment/i.test(title) ||
           /Checking your browser/i.test(blob) ||
@@ -2792,7 +2941,7 @@ async function inspectPageHealth(tabId) {
           /internet\s*bot/i.test(blob) ||
           /just\s*checking/i.test(blob) ||
           /prove\s+that\s+you('?re| are)\s+human/i.test(blob) ||
-          /captcha/i.test(blob) ||
+          /px-captcha|#px-captcha|perimeterx/i.test(blob) ||
           /unusual activity/i.test(blob) ||
           /rate.?limit/i.test(blob) ||
           /too many (requests|attempts)/i.test(blob) ||
@@ -2948,16 +3097,15 @@ async function recoverFromGateway(tabId, formUrl) {
 /**
  * Press & Hold / HUMAN challenge — never hard-refresh the page for these.
  * Refreshing mid-hold wipes the widget and undoes the hold.
+ * Require holdBtn or hold-specific copy — generic /captcha/ in page HTML is a
+ * false positive that caused wipe-thrash → MORE real Press & Hold.
  */
 function isHoldChallengeHealth(health) {
   if (!health) return false;
   if (health.holdBtn) return true;
   const detail = String(health.detail || "");
-  return (
-    health.reason === "challenge" &&
-    /hold|press\s*(&|and)?\s*hold|human|captcha|verify you are|px-captcha|before we continue/i.test(
-      detail
-    )
+  return /press\s*(&|and)?\s*hold|hold to verify|before we continue|internet\s*bot|px-captcha|confirm you are\s*(a\s*)?human/i.test(
+    detail
   );
 }
 
@@ -2998,16 +3146,20 @@ async function waitHoldClearThenReady(
     return { ok: false, reason: "gateway", health };
   }
 
-  const needsHold =
-    health.holdBtn ||
-    health.reason === "challenge" ||
-    isHoldChallengeHealth(health);
+  // Only real Press & Hold / HUMAN widget — not generic “challenge”/captcha HTML.
+  const needsHold = health.holdBtn || isHoldChallengeHealth(health);
 
   if (!needsHold) {
     return { ok: !!health.ok, reason: health.reason, health };
   }
 
-  // Optional short clear rounds (usually 0 — wipe-first)
+  await noteHoldSeen("waitHold-detected", {
+    reason: health.reason,
+    holdBtn: !!health.holdBtn,
+    detail: String(health.detail || "").slice(0, 80)
+  });
+
+  // Optional short clear rounds (usually 0 — wipe-first); CDP hold disabled.
   for (let round = 0; round < maxRounds; round++) {
     await chrome.storage.session.set({
       lastRunAt: Date.now(),
@@ -3047,13 +3199,28 @@ async function waitHoldClearThenReady(
       origin || (host ? `https://${host}` : "https://www.change.org"),
       "hold-uncleared-wipe"
     );
+    await noteHoldWiped();
     holdDeadEndStrikes += 1;
+    holdWipeStreak += 1;
+    // Cool down after wipe so the next load isn't immediately re-challenged.
+    let pause = HOLD_POST_WIPE_PAUSE_MS;
+    if (holdWipeStreak >= HOLD_WIPE_STREAK_COOL_AFTER) {
+      pause = HOLD_WIPE_STREAK_COOL_MS;
+      holdWipeStreak = 0;
+      await chrome.storage.session.set({
+        lastRunAt: Date.now(),
+        lastRunOk: false,
+        lastRunError: `Press & Hold streak — cooling ${Math.round(pause / 1000)}s (IP heat)`
+      });
+    }
+    await sleep(pause);
     return {
       ok: false,
       reason: "hold-wiped",
       escaped: true,
       wipe: escaped,
-      strikes: holdDeadEndStrikes
+      strikes: holdDeadEndStrikes,
+      pausedMs: pause
     };
   }
 
@@ -3299,48 +3466,63 @@ async function trustedClickSignFormContinue(tabId) {
   try {
     let last = null;
     for (let i = 0; i < 4; i++) {
-      // Prefer pure CDP find (most reliable on Change.org React)
-      last = await cdpClickButtonByLabel(tabId, "^\\s*continue\\s*$");
+      if (!USE_CDP_CLICKS) {
+        last = await pageClickByLabel(tabId, "^\\s*continue\\s*$");
+      } else {
+        last = await cdpClickButtonByLabel(tabId, "^\\s*continue\\s*$");
+      }
       await sleep(900);
       if (!(await pageHasSignFormContinue(tabId))) {
-        return { ok: true, ...(last || {}), method: "cdp-sign-continue", clicks: i + 1 };
+        return {
+          ok: true,
+          ...(last || {}),
+          method: USE_CDP_CLICKS ? "cdp-sign-continue" : "page-sign-continue",
+          clicks: i + 1
+        };
       }
-      // Fallback: content-script locator coords
-      const loc = await locateInMainFrame(tabId, "__freshSessionLocateSignFormContinue");
-      if (loc) {
-        last = await trustedClickAt(tabId, loc.x, loc.y);
-        await sleep(800);
-        if (!(await pageHasSignFormContinue(tabId))) {
-          return {
-            ok: true,
-            text: loc.text,
-            x: loc.x,
-            y: loc.y,
-            method: "cdp-sign-continue-fallback",
-            clicks: i + 1
-          };
+      if (USE_CDP_CLICKS) {
+        const loc = await locateInMainFrame(tabId, "__freshSessionLocateSignFormContinue");
+        if (loc) {
+          last = await trustedClickAt(tabId, loc.x, loc.y);
+          await sleep(800);
+          if (!(await pageHasSignFormContinue(tabId))) {
+            return {
+              ok: true,
+              text: loc.text,
+              x: loc.x,
+              y: loc.y,
+              method: "cdp-sign-continue-fallback",
+              clicks: i + 1
+            };
+          }
         }
       }
     }
     return {
       ok: false,
       ...(last || {}),
-      method: "cdp-sign-continue",
+      method: USE_CDP_CLICKS ? "cdp-sign-continue" : "page-sign-continue",
       error: "Continue still on screen after retries"
     };
   } catch (err) {
-    return { ok: false, error: String(err?.message || err), method: "cdp-sign-continue" };
+    return { ok: false, error: String(err?.message || err), method: "sign-continue" };
   }
 }
 
-/** Locate Sign Petition / Submit / Continue and CDP-click it (React ignores JS .click()). */
+/** Locate Sign Petition / Submit / Continue — page click preferred (no CDP banner). */
 async function trustedClickSubmit(tabId) {
   try {
-    // Prefer guest Continue when that's the visible CTA
     if (await pageHasSignFormContinue(tabId)) {
       return trustedClickSignFormContinue(tabId);
     }
-    // Direct label find is most reliable on Change.org verify → Sign
+    if (!USE_CDP_CLICKS) {
+      const pageSign = await pageClickByLabel(tabId, "^sign(\\s+this)?\\s+petition$");
+      if (pageSign?.ok) {
+        await sleep(400);
+        return { ...pageSign, method: "page-sign-label" };
+      }
+      return runInTab(tabId, "__freshSessionDoSubmit");
+    }
     const byLabel = await cdpClickButtonByLabel(tabId, "^sign(\\s+this)?\\s+petition$");
     if (byLabel?.ok) {
       await sleep(400);
@@ -3365,7 +3547,7 @@ async function trustedClickSubmit(tabId) {
       click
     };
   } catch (err) {
-    return { ok: false, error: String(err?.message || err), method: "cdp-submit" };
+    return { ok: false, error: String(err?.message || err), method: "submit" };
   }
 }
 
@@ -3401,6 +3583,9 @@ async function waitForVerifyAddressModal(tabId, timeoutMs = VERIFY_APPEAR_MS) {
 }
 
 async function ensureDebuggerAttached(tabId) {
+  if (!USE_CDP_CLICKS && !USE_CDP_GEO && !USE_CDP_HOLD) {
+    throw new Error("cdp-disabled-for-hold-prevention");
+  }
   const target = { tabId };
   let attachedHere = false;
   try {
@@ -3410,6 +3595,46 @@ async function ensureDebuggerAttached(tabId) {
     if (!/already attached/i.test(String(err?.message || err))) throw err;
   }
   return { target, attachedHere };
+}
+
+/** Non-CDP click by label — preferred to avoid HUMAN/PX debugger detection. */
+async function pageClickByLabel(tabId, labelRegexSource) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: (src) => {
+        const re = new RegExp(src, "i");
+        const nodes = [
+          ...document.querySelectorAll(
+            "button, [role='button'], input[type='submit'], input[type='button'], a"
+          )
+        ];
+        for (const el of nodes) {
+          const text = (
+            (el.textContent || "") +
+            " " +
+            (el.value || "") +
+            " " +
+            (el.getAttribute("aria-label") || "")
+          )
+            .replace(/\s+/g, " ")
+            .trim();
+          if (!re.test(text)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 4 || r.height < 4) continue;
+          el.focus?.();
+          el.click();
+          return { ok: true, label: text.slice(0, 60), via: "page-click" };
+        }
+        return { ok: false, reason: "no-matching-button" };
+      },
+      args: [labelRegexSource]
+    });
+    const hit = (results || []).map((r) => r?.result).find((r) => r?.ok);
+    return hit || { ok: false, reason: "no-frame-hit" };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
 }
 
 /** Find a button by exact/near label entirely in the page via CDP (avoids iframe/coord drift). */
@@ -3474,6 +3699,9 @@ async function cdpFindButtonCenter(tabId, labelRegexSource) {
 
 /** Single trusted CDP click at viewport CSS coords (React ignores synthetic clicks). */
 async function trustedClickAt(tabId, x, y, { keepAttached = false } = {}) {
+  if (!USE_CDP_CLICKS) {
+    return { ok: false, error: "cdp-clicks-disabled", skipped: true };
+  }
   const hasDebugger =
     typeof chrome !== "undefined" &&
     chrome.debugger &&
@@ -4294,14 +4522,22 @@ async function runScheduledTick() {
         break;
       }
 
-      // Hold → quick clear or wipe (owned by fillSubmitResetTab); light pre-check
+      // Hold → wipe-first only (no clear rounds). If wiped, cool off and end tick.
       try {
-        await waitHoldClearThenReady(target.tab.id, target.host, {
-          maxRounds: 1,
+        const pre = await waitHoldClearThenReady(target.tab.id, target.host, {
+          maxRounds: HOLD_CLEAR_ROUNDS_BEFORE_WIPE,
           formUrl: live.formUrl || NORWALK_PETITION_HOME,
           origin: target.origin,
           wipeIfStuck: true
         });
+        if (pre?.reason === "hold-wiped") {
+          try {
+            await noteCycleCompleted(false);
+          } catch {
+            /* ignore */
+          }
+          break;
+        }
       } catch (err) {
         if (isNoTabError(err)) {
           await clearStaleAutoRunTab(target.tab.id);
@@ -4328,9 +4564,14 @@ async function runScheduledTick() {
 
       const errText = String(result?.error || "");
       if (result?.holdWiped || /wipe\+reload|hold-wiped|escaped via wipe/i.test(errText)) {
-        // Wipe already done — continue next cycle on clean session (no restart thrash)
-        if (i < RUNS_PER_MINUTE - 1) await sleep(GAP_BETWEEN_RUNS_MS);
-        continue;
+        try {
+          await noteCycleCompleted(false);
+        } catch {
+          /* ignore */
+        }
+        // Wipe already done — cool off; don't hammer the same IP with instant retries.
+        await sleep(HOLD_POST_WIPE_PAUSE_MS);
+        break;
       }
       if (
         result &&
@@ -4344,7 +4585,7 @@ async function runScheduledTick() {
           await clearStaleAutoRunTab(target.tab.id);
           break;
         }
-        if (/hold|Press & Hold|human|captcha|bot/i.test(errText)) {
+        if (/hold|Press & Hold|internet\s*bot|px-captcha/i.test(errText)) {
           try {
             await escapeHoldWithWipe(
               target.tab.id,
@@ -4352,14 +4593,15 @@ async function runScheduledTick() {
               target.origin,
               "autorun-hold-error-wipe"
             );
+            await noteHoldWiped();
           } catch (err) {
             if (isNoTabError(err)) {
               await clearStaleAutoRunTab(target.tab.id);
               break;
             }
           }
-          if (i < RUNS_PER_MINUTE - 1) await sleep(GAP_BETWEEN_RUNS_MS);
-          continue;
+          await sleep(HOLD_POST_WIPE_PAUSE_MS);
+          break;
         }
         // Gateway / hard Cloudflare → cool-down
         if (/502|Bad Gateway|gateway|overloaded|Cloudflare/i.test(errText)) {
@@ -4370,8 +4612,15 @@ async function runScheduledTick() {
         continue;
       }
 
+      try {
+        await noteCycleCompleted(!!result?.ok);
+      } catch {
+        /* ignore */
+      }
+
       if (result?.ok) {
         botHoldStrikes = Math.max(0, botHoldStrikes - 1);
+        holdWipeStreak = 0;
         resetHoldDeadEndStrikes();
         const count = await getRunCount();
         // Periodic fresh Chrome fingerprint (companion quit+reopen) — before soft pause
@@ -4568,18 +4817,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return;
     }
     if (msg?.type === "botHoldSeen" || msg?.type === "holdChallengeHit") {
-      // Page saw Press & Hold — clear with trusted mouse (~30s+) while auto-run keeps going
+      // Page saw Press & Hold — instrument + wipe-first (no CDP solve).
       const tabId = _sender?.tab?.id;
       const host = msg.host || (_sender?.tab?.url ? hostFromUrl(_sender.tab.url) : null);
+      await noteHoldSeen("content-script", {
+        label: msg.strategy?.label || msg.label || null,
+        cleared: !!msg.cleared
+      });
 
       if (msg.cleared && msg.host && msg.strategy) {
         await rememberBotClear(msg.host, msg.strategy);
       }
 
+      // During post-wipe cool, ignore spam from content script (prevents wipe thrash).
+      if (Date.now() - lastHoldWipeAt < HOLD_POST_WIPE_PAUSE_MS) {
+        sendResponse({ ok: true, cooled: true });
+        return;
+      }
+
       if (tabId && (msg.needsTrusted || !msg.cleared || msg?.type === "holdChallengeHit")) {
-        // During a fill cycle, waitHoldClearThenReady owns the hold→submit order
         if (!tickRunning) {
-          waitHoldClearThenReady(tabId, host, { maxRounds: 2 }).catch(() => {});
+          waitHoldClearThenReady(tabId, host, {
+            maxRounds: HOLD_CLEAR_ROUNDS_BEFORE_WIPE,
+            formUrl: NORWALK_PETITION_HOME,
+            origin: host ? `https://${host}` : "https://www.change.org",
+            wipeIfStuck: true
+          }).catch(() => {});
         }
         sendResponse({ ok: true, clearing: !tickRunning, deferred: !!tickRunning });
         return;
@@ -4664,6 +4927,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       ]);
       const runCount = await getRunCount();
       const hold = await getBotHold();
+      const holdStats = await getHoldStats();
       const learned = host ? await getBotClearMemory(host) : [];
       let cookieProbe = null;
       if (host) {
@@ -4695,6 +4959,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         cookieProbe,
         runCount,
         botHold: hold,
+        holdStats,
+        cdp: { geo: USE_CDP_GEO, hold: USE_CDP_HOLD, clicks: USE_CDP_CLICKS },
         botLearned: learned.length,
         commentCadence: {
           enabled: !!cadence.enabled,
@@ -4704,6 +4970,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           batchRunning: !!cadence.batchRunning
         }
       });
+      return;
+    }
+    if (msg?.type === "resetHoldStats") {
+      const fresh = {
+        seen: 0,
+        episodes: 0,
+        polls: 0,
+        wiped: 0,
+        byTrigger: {},
+        lastSeenAt: 0,
+        lastTrigger: null,
+        windowStartedAt: Date.now(),
+        cyclesSinceHold: 0,
+        cyclesTotal: 0,
+        debuggerAttachedAtSeen: 0
+      };
+      await chrome.storage.session.set({ holdStats: fresh });
+      sendResponse({ ok: true, holdStats: fresh });
       return;
     }
     if (msg?.type === "seedCommentCadence") {
