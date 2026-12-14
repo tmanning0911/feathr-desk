@@ -30,7 +30,13 @@ from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
 UA_RESEND = "HolyRosaryFightsBack/1.0 (+https://holyrosaryfightsbacktn.com)"
-UA_GET = "Mozilla/5.0 (compatible; OISConfirmWatch/1.0)"
+# Change.org treats bot-like UAs differently: OISConfirmWatch/1.0 was getting
+# 302 → petition home (no promote) while still looking "successful". Use a
+# normal browser UA so confirm lands on promote_or_share.
+UA_GET = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 CONFIRM_SUBJ = re.compile(r"confirm your email|signature will be removed", re.I)
 CONFIRM_URL = re.compile(
     r"https://www\.change\.org/[^\s\"'<>]+/signatures/confirm\?token=[a-f0-9-]+",
@@ -116,16 +122,40 @@ class CaptureRedirect(HTTPRedirectHandler):
     def __init__(self) -> None:
         super().__init__()
         self.final: str | None = None
+        self.hops: list[str] = []
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        loc = headers.get("Location") or newurl
+        self.hops.append(str(loc))
         self.final = newurl
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def classify_confirm(final: str | None, hops: list[str] | None = None) -> str:
+    """Return promote_or_share | failed_token | petition_home | hold | other."""
+    blob = " ".join([*(hops or []), final or ""]).lower()
+    if "failed_token" in blob or "sign_confirm_error=failed_token" in blob:
+        return "failed_token"
+    if "promote_or_share" in blob or "/psf/" in blob:
+        return "promote_or_share"
+    if "press" in blob and "hold" in blob:
+        return "hold"
+    if "change.org/p/" in blob and "confirm" not in blob:
+        return "petition_home"
+    return "other"
 
 
 def get_confirm(url: str) -> dict[str, Any]:
     cap = CaptureRedirect()
     opener = build_opener(cap)
-    req = Request(url, headers={"User-Agent": UA_GET})
+    req = Request(
+        url,
+        headers={
+            "User-Agent": UA_GET,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
     try:
         with opener.open(req, timeout=45) as resp:
             final = cap.final or resp.geturl()
@@ -134,17 +164,41 @@ def get_confirm(url: str) -> dict[str, Any]:
         final = cap.final or getattr(e, "url", url)
         code = e.code
     except URLError as e:
-        return {"http": None, "final_url": url, "error": str(e), "status": "failed"}
+        return {
+            "http": None,
+            "final_url": url,
+            "error": str(e),
+            "status": "failed",
+            "redirect_class": "network_error",
+            "hops": [],
+        }
 
+    rclass = classify_confirm(final, cap.hops)
     err = None
-    status = "confirmed_fresh"
-    if "failed_token" in (final or ""):
+    # Real success = share/thanks redirect. Petition-home-only was a false positive
+    # under the old bot UA (302 home without promote, no failed_token).
+    if rclass == "promote_or_share":
+        status = "confirmed_fresh"
+    elif rclass == "failed_token":
         err = "failed_token"
         status = "already_used_or_invalid"
     elif code and int(code) >= 400:
         err = f"http_{code}"
         status = "failed"
-    return {"http": code, "final_url": final, "error": err, "status": status}
+    elif rclass == "petition_home":
+        err = "confirm_without_promote"
+        status = "confirm_no_promote"
+    else:
+        err = f"unexpected_redirect:{rclass}"
+        status = "failed"
+    return {
+        "http": code,
+        "final_url": final,
+        "error": err,
+        "status": status,
+        "redirect_class": rclass,
+        "hops": list(cap.hops),
+    }
 
 
 def list_recent_confirms(key: str, pages: int = 3) -> list[dict[str, Any]]:
@@ -222,16 +276,22 @@ def process_one(key: str, it: dict[str, Any], st: dict[str, Any]) -> dict[str, A
         "final_url": result.get("final_url"),
         "error": result.get("error"),
         "status": result.get("status"),
+        "redirect_class": result.get("redirect_class"),
+        "hops": result.get("hops") or [],
         "lag_s": lag_s,
     }
     st.setdefault("clicked_ids", [])
     if eid not in st["clicked_ids"]:
         st["clicked_ids"].append(eid)
-    stats = st.setdefault("stats", {"fresh": 0, "already": 0, "failed": 0})
+    stats = st.setdefault(
+        "stats", {"fresh": 0, "already": 0, "failed": 0, "no_promote": 0}
+    )
     if row["status"] == "confirmed_fresh":
         stats["fresh"] = int(stats.get("fresh") or 0) + 1
     elif str(row["status"]).startswith("already"):
         stats["already"] = int(stats.get("already") or 0) + 1
+    elif row["status"] == "confirm_no_promote":
+        stats["no_promote"] = int(stats.get("no_promote") or 0) + 1
     else:
         stats["failed"] = int(stats.get("failed") or 0) + 1
     st["last_click"] = row
