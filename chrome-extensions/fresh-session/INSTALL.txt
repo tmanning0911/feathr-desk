@@ -1,0 +1,37 @@
+Fresh Session — Chrome extension
+================================
+
+What it does
+------------
+- Wipe cookies + site storage for the page you're on (look like a new visitor).
+- Autofill a random first name, last name, email, state (abbr), and ZIP.
+- Optional: auto-wipe a site when you navigate away from it.
+- Never-wipe list for Google, bank, etc.
+
+What it does NOT do
+-------------------
+- Does not change your IP (use Cloudflare WARP for that).
+- Does not fully beat browser fingerprinting.
+- Best combo: WARP on + a separate Chrome profile ("Clean Browse") + this extension.
+
+Install (unpacked)
+------------------
+1. Open Chrome → chrome://extensions
+2. Turn on "Developer mode" (top right)
+3. Click "Load unpacked"
+4. Select this folder:
+   /Users/taylormanning/Gmail Manager/chrome-extensions/fresh-session
+5. Pin the extension from the puzzle-piece menu
+6. After code changes, hit Reload on the extension card
+
+Use
+---
+- Open your game / form page
+- Click the icon → "Wipe, reload & fill form" (or "Fill random identity")
+- Toggle "Auto-wipe when I leave a site" if you want that
+- Edit the never-wipe list so you don't get logged out of important accounts
+
+Field matching
+--------------
+Looks for first/last name, email, state, and ZIP via name/id/placeholder/
+autocomplete/label (e.g. firstName, last_name, email, state, zip, postal-code).
