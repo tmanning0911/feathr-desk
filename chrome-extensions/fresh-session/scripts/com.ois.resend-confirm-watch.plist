@@ -6,7 +6,7 @@
   <string>com.ois.resend-confirm-watch</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/python3</string>
+    <string>/usr/bin/python3</string>
     <string>-u</string>
     <string>/Users/taylormanning/Gmail Manager/chrome-extensions/fresh-session/scripts/resend-confirm-watch.py</string>
   </array>
@@ -27,7 +27,7 @@
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     <key>OIS_CONFIRM_POLL_SEC</key>
-    <string>8</string>
+    <string>20</string>
     <key>OIS_CONFIRM_STATE</key>
     <string>/Users/taylormanning/Library/Application Support/ois-resend-confirm/state.json</string>
     <key>OIS_CONFIRM_LOG</key>

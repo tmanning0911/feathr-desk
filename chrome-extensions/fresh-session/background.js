@@ -4,14 +4,14 @@ const ALARM_NAME = "freshSessionEvery1m";
 const HOLD_WATCH_ALARM = "freshSessionHoldWatch";
 const COMMENT_CADENCE_ALARM = "freshSessionCommentCadence";
 /**
- * Back-to-back fills. Next tick starts as soon as this one finishes.
+ * Hold-minimizing stable rate (Ryan): ~1–1.5/min (still in 1–2 band).
  * CDP off. Soft wipe only on *confirmed* Press & Hold. No quit strand.
  */
-const RUNS_PER_MINUTE = 2;
-/** Short settle so the next fill starts as soon as the page is ready. */
-const GAP_BETWEEN_RUNS_MS = 1200;
-/** Re-arm as soon as the tick finishes. */
-const TICK_REARM_MS = 1200;
+const RUNS_PER_MINUTE = 1;
+/** Pause between back-to-back cycles (Places / verify need a beat). */
+const GAP_BETWEEN_RUNS_MS = 8000;
+/** Re-arm — cooler cadence (~1.3/min) to keep HUMAN/PX from re-firing. */
+const TICK_REARM_MS = 45000;
 /** Prep wipe rarely — cookie churn heats hold rate. */
 const PREP_WIPE_MIN_INTERVAL_MS = 180000;
 let lastPrepWipeAt = 0;
@@ -61,7 +61,7 @@ const USE_CDP_HOLD = false;
  */
 const USE_CDP_CLICKS = false;
 /** How long to wait for the "Verify your address" modal to appear. */
-const VERIFY_APPEAR_MS = 4500;
+const VERIFY_APPEAR_MS = 7000;
 // This petition has no address-verify step. Leave the wait off.
 const ADDRESS_VERIFY_PAUSED = true;
 const VERIFY_POLL_MS = 350;
@@ -4624,16 +4624,6 @@ async function syncAutoRun(settings) {
   }
 }
 
-// Each fill kicks the LaunchAgent confirmer. That job opens the link in Chrome.
-async function confirmVerificationEmails() {
-  try {
-    const res = await fetch("http://127.0.0.1:8771/confirm?n=2", { cache: "no-store" });
-    if (!res.ok) return { opened: 0 };
-    return await res.json();
-  } catch {
-    return { opened: 0 };
-  }
-}
 
 async function runScheduledTick() {
   if (tickRunning) {
@@ -4811,11 +4801,6 @@ async function runScheduledTick() {
         await noteCycleCompleted(!!result?.ok);
       } catch {
         /* ignore */
-      }
-      try {
-        await confirmVerificationEmails();
-      } catch {
-        /* confirm feed down — keep signing */
       }
 
       if (result?.ok) {

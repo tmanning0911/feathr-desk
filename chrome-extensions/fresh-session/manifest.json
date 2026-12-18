@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.51",
-  "description": "Chrome: iPetitions ~3/min + confirm-watch verify; KeepAlive companion.",
+  "version": "1.9.52",
+  "description": "Chrome: iPetitions Norwalk petition \u2014 wipe+fill+sign; KeepAlive companion.",
   "permissions": [
     "storage",
     "tabs",
@@ -22,21 +22,36 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["geo-main.js"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "geo-main.js"
+      ],
       "run_at": "document_start",
       "all_frames": true,
       "world": "MAIN"
     },
     {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["geo-injector.js"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "geo-injector.js"
+      ],
       "run_at": "document_start",
       "all_frames": true
     },
     {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["bot-clear.js"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "bot-clear.js"
+      ],
       "run_at": "document_idle",
       "all_frames": true
     }
