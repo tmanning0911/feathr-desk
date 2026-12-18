@@ -77,5 +77,5 @@ const COMMENT_CADENCE_DEFAULTS = {
   pauseAutoRun: true,
   forceComment: true,
   petitionUrl:
-    "https://www.change.org/p/tell-mayor-smyth-and-the-city-of-norwalk-to-invest-4-million-in-children-s-mental-health"
+    "https://www.ipetitions.com/p/tell-mayor-smyth-and-the-city-of-norwalk-to-invest-4-millio/"
 };

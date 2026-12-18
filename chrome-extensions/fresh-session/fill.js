@@ -196,8 +196,11 @@
       return "comment";
     }
 
-    // Bare textareas on Change.org are usually the support comment
-    if (el.tagName === "TEXTAREA" && /change\.org/i.test(location.hostname)) {
+    // Bare textareas on Change.org / iPetitions are usually the support comment
+    if (
+      el.tagName === "TEXTAREA" &&
+      /(change\.org|ipetitions\.com)/i.test(location.hostname)
+    ) {
       return "comment";
     }
 
@@ -544,9 +547,23 @@
   }
 
   function collectFields() {
-    return [...document.querySelectorAll("input, select, textarea")].filter((el) => {
+    const onIpetitions = /ipetitions\.com/i.test(location.hostname);
+    const signRoot = onIpetitions
+      ? document.querySelector("#sign-form-desktop") ||
+        document.querySelector("form.lp-sign-form") ||
+        document.querySelector("#sign-form-popup")
+      : null;
+    const scope = signRoot || document;
+    return [...scope.querySelectorAll("input, select, textarea")].filter((el) => {
       const t = (el.type || "").toLowerCase();
-      return !["hidden", "password", "submit", "button", "checkbox", "radio", "file", "image"].includes(t);
+      if (["hidden", "password", "submit", "button", "checkbox", "radio", "file", "image"].includes(t)) {
+        return false;
+      }
+      const name = String(el.name || "").toLowerCase();
+      // iPetitions honeypot + header search must stay empty
+      if (name === "website_url" || name === "q") return false;
+      if (el.closest(".ds-header__search-form")) return false;
+      return true;
     });
   }
 
@@ -698,6 +715,21 @@
       }
     }
 
+    // iPetitions: force US on country override when present
+    if (/ipetitions\.com/i.test(location.hostname)) {
+      try {
+        const form =
+          document.querySelector("#sign-form-desktop") ||
+          document.querySelector("form.lp-sign-form");
+        const country = form?.querySelector('input[name="country_override"]');
+        if (country && setValue(country, "US", { force: true })) {
+          matched.push("country");
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
     const total = Object.values(filled).reduce((a, b) => a + b, 0);
     return {
       ok: true,
@@ -824,6 +856,30 @@
           y: Math.round(r.top + r.height / 2),
           needsTrustedClick: true
         };
+      }
+    }
+
+    // iPetitions: prefer the desktop sign form submit
+    if (/ipetitions\.com/i.test(location.hostname)) {
+      const form =
+        document.querySelector("#sign-form-desktop") ||
+        document.querySelector("form.lp-sign-form");
+      const btn =
+        form?.querySelector('button[type="submit"]') ||
+        form?.querySelector('input[type="submit"]');
+      if (btn) {
+        const r = btn.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          const text = `${btn.textContent || ""} ${btn.value || ""}`.replace(/\s+/g, " ").trim();
+          return {
+            ok: true,
+            text: text.slice(0, 80) || "Sign petition",
+            x: Math.round(r.left + r.width / 2),
+            y: Math.round(r.top + r.height / 2),
+            needsTrustedClick: true,
+            kind: "ipetitions-sign"
+          };
+        }
       }
     }
 
@@ -1509,7 +1565,7 @@
   window.__freshSessionLocateSignFormContinue = locateSignFormContinue;
 
   // Reinject refreshes window.__freshSessionDo*; once-per-page listener calls through them.
-  if (!window.__freshSessionFillListener) {
+  if (!window.__freshSessionFillListener && typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     window.__freshSessionFillListener = true;
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       try {

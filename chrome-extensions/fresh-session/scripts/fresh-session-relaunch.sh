@@ -58,7 +58,7 @@ kill_dedicated() {
   fi
 }
 
-clear_change_org_cookies() {
+clear_petition_cookies() {
   local db="${COOKIES_DB}"
   if [[ ! -f "${db}" ]]; then
     log "cookies db missing — skip clear (${db})"
@@ -71,11 +71,11 @@ clear_change_org_cookies() {
   local before after attempt
   before="?"
   for attempt in 1 2 3 4 5 6 7 8; do
-    before="$(sqlite3 "${db}" "SELECT COUNT(*) FROM cookies WHERE host_key LIKE '%change.org%';" 2>/dev/null || echo "?")"
-    if sqlite3 "${db}" "DELETE FROM cookies WHERE host_key LIKE '%change.org%';" 2>/dev/null; then
-      after="$(sqlite3 "${db}" "SELECT COUNT(*) FROM cookies WHERE host_key LIKE '%change.org%';" 2>/dev/null || echo "?")"
-      log "cleared change.org cookies: before=${before} after=${after} attempt=${attempt}"
-      # Also wipe Local Storage folder for change.org origins if present
+    before="$(sqlite3 "${db}" "SELECT COUNT(*) FROM cookies WHERE host_key LIKE '%change.org%' OR host_key LIKE '%ipetitions.com%' OR host_key LIKE '%ipt.io%';" 2>/dev/null || echo "?")"
+    if sqlite3 "${db}" "DELETE FROM cookies WHERE host_key LIKE '%change.org%' OR host_key LIKE '%ipetitions.com%' OR host_key LIKE '%ipt.io%';" 2>/dev/null; then
+      after="$(sqlite3 "${db}" "SELECT COUNT(*) FROM cookies WHERE host_key LIKE '%change.org%' OR host_key LIKE '%ipetitions.com%' OR host_key LIKE '%ipt.io%';" 2>/dev/null || echo "?")"
+      log "cleared petition cookies (change.org/ipetitions/ipt.io): before=${before} after=${after} attempt=${attempt}"
+      # Also wipe Local Storage folder for petition origins if present
       rm -rf "${PROFILE_DIR}/Default/Local Storage/leveldb" 2>/dev/null || true
       return 0
     fi
@@ -118,7 +118,7 @@ if command -v lsof >/dev/null 2>&1 && [[ -f "${COOKIES_DB}" ]]; then
 fi
 
 # 2) Clear stuck site cookies in dedicated profile
-clear_change_org_cookies
+clear_petition_cookies
 
 # 3) Relaunch dedicated Chrome only
 if [[ ! -x "${CHROME_BIN}" ]]; then

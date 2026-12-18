@@ -8,8 +8,8 @@
   };
 
   const PETITION =
-    "https://www.change.org/p/tell-mayor-smyth-and-the-city-of-norwalk-to-invest-4-million-in-children-s-mental-health";
-  const ORIGIN = "https://www.change.org";
+    "https://www.ipetitions.com/p/tell-mayor-smyth-and-the-city-of-norwalk-to-invest-4-millio/";
+  const ORIGIN = "https://www.ipetitions.com";
   const COMPANION = "http://127.0.0.1:8766";
 
   const postProbe = async (payload) => {

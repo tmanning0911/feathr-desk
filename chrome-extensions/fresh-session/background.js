@@ -147,7 +147,18 @@ const DEFAULTS = {
 const lastHostByTab = new Map();
 
 const NORWALK_PETITION_HOME =
-  "https://www.change.org/p/tell-mayor-smyth-and-the-city-of-norwalk-to-invest-4-million-in-children-s-mental-health";
+  "https://www.ipetitions.com/p/tell-mayor-smyth-and-the-city-of-norwalk-to-invest-4-millio/";
+const NORWALK_PETITION_ORIGIN = "https://www.ipetitions.com";
+const NORWALK_PETITION_TAB_URLS = [
+  "*://www.ipetitions.com/p/*",
+  "*://ipetitions.com/p/*",
+  "*://www.ipetitions.com/petition/*",
+  "*://ipetitions.com/petition/*",
+  "*://www.change.org/p/*",
+  "*://change.org/p/*"
+];
+const NORWALK_PETITION_URL_RE =
+  /(?:ipetitions\.com\/(?:p|petition)\/tell-mayor-smyth|change\.org\/p\/tell-mayor-smyth)/i;
 
 /** Fire-and-forget POST/GET to the local Fresh Session companion. */
 async function companionFetch(path, body) {
@@ -220,7 +231,7 @@ async function requestBrowserRestart(reason, { force = false } = {}) {
         lastRunError: `Companion down — skipped Chrome restart (${why}); keeping auto-run`
       });
       try {
-        await wipeOrigin("https://www.change.org");
+        await wipeOrigin(NORWALK_PETITION_ORIGIN);
       } catch {
         /* ignore */
       }
@@ -242,9 +253,9 @@ async function requestBrowserRestart(reason, { force = false } = {}) {
       lastRunOk: false,
       lastRunError: `Browser restart requested — ${why}`
     });
-    // Clear stuck change.org state while Chrome can still use browsingData APIs.
+    // Clear stuck petition-site state while Chrome can still use browsingData APIs.
     try {
-      await wipeOrigin("https://www.change.org");
+      await wipeOrigin(NORWALK_PETITION_ORIGIN);
     } catch {
       /* companion also tries sqlite clear after quit */
     }
@@ -300,8 +311,8 @@ async function escapeHoldWithWipe(tabId, formUrl, origin, reason) {
   const targetUrl =
     normalizeFormUrl(formUrl) ||
     normalizeFormUrl(NORWALK_PETITION_HOME) ||
-    "https://www.change.org";
-  const wipeOriginUrl = origin || "https://www.change.org";
+    NORWALK_PETITION_ORIGIN;
+  const wipeOriginUrl = origin || originFromUrl(targetUrl) || NORWALK_PETITION_ORIGIN;
 
   await chrome.storage.session.set({
     lastRunAt: now,
@@ -517,15 +528,15 @@ async function getHoldStats() {
 }
 
 /**
- * Wipe change.org cookies/storage + land on petition before every fill cycle.
+ * Wipe petition-site cookies/storage + land on petition before every fill cycle.
  * Uses fast cookie wipe (hold escape still does hard wipe) so ~4/min stays feasible.
  */
 async function prepChangeOrgCycle(tabId, origin, formUrl) {
   const targetUrl =
     normalizeFormUrl(formUrl) ||
     normalizeFormUrl(NORWALK_PETITION_HOME) ||
-    "https://www.change.org";
-  const wipeOriginUrl = origin || "https://www.change.org";
+    NORWALK_PETITION_ORIGIN;
+  const wipeOriginUrl = origin || originFromUrl(targetUrl) || NORWALK_PETITION_ORIGIN;
   const now = Date.now();
   const skipWipe =
     now - lastPrepWipeAt < PREP_WIPE_MIN_INTERVAL_MS ||
@@ -557,8 +568,8 @@ async function prepChangeOrgCycle(tabId, origin, formUrl) {
       const tab = await chrome.tabs.get(tabId);
       const u = String(tab?.url || "");
       alreadyHome =
-        /change\.org\/p\/tell-mayor-smyth/i.test(u) &&
-        !/\/psf\/|promote_or_share/i.test(u);
+        NORWALK_PETITION_URL_RE.test(u) &&
+        !/\/psf\/|promote_or_share|\/sign\/?$/i.test(u);
     } catch {
       /* navigate */
     }
@@ -619,10 +630,10 @@ async function maybePeriodicFreshChrome(runCount) {
     lastRunError: `Periodic soft session refresh after ${n} runs (no Chrome quit)`
   });
   try {
-    await wipeOriginFast("https://www.change.org");
+    await wipeOriginFast(NORWALK_PETITION_ORIGIN);
   } catch {
     try {
-      await wipeOrigin("https://www.change.org");
+      await wipeOrigin(NORWALK_PETITION_ORIGIN);
     } catch {
       /* ignore */
     }
@@ -634,22 +645,23 @@ async function maybePeriodicFreshChrome(runCount) {
 /** Prefer the live Norwalk petition tab for auto-run after reload/startup. */
 async function findNorwalkPetitionTab() {
   const tabs = await chrome.tabs.query({});
-  const home = tabs.find(
+  const preferHost = /ipetitions\.com/i.test(NORWALK_PETITION_HOME)
+    ? /ipetitions\.com/i
+    : /change\.org/i;
+  const candidates = tabs.filter(
     (t) =>
       t.url &&
-      /change\.org\/p\/tell-mayor-smyth/i.test(t.url) &&
-      !/\/psf\/|promote_or_share|dashboard/i.test(t.url)
+      NORWALK_PETITION_URL_RE.test(t.url) &&
+      !/\/psf\/|promote_or_share|dashboard|\/sign\/?$/i.test(t.url)
   );
-  if (home) return home;
-  // Chip-in / share funnel still counts — leave it before pinning auto-run
-  return (
-    tabs.find(
-      (t) =>
-        t.url &&
-        /change\.org\/p\/tell-mayor-smyth/i.test(t.url) &&
-        !/dashboard/i.test(t.url)
-    ) || null
+  const preferred = candidates.find((t) => preferHost.test(t.url));
+  if (preferred) return preferred;
+  if (candidates[0]) return candidates[0];
+  // Chip-in / share / confirm funnel still counts — leave it before pinning auto-run
+  const loose = tabs.filter(
+    (t) => t.url && NORWALK_PETITION_URL_RE.test(t.url) && !/dashboard/i.test(t.url)
   );
+  return loose.find((t) => preferHost.test(t.url)) || loose[0] || null;
 }
 
 /** After extension reload, re-pin auto-run onto the open petition tab. */
@@ -1100,7 +1112,7 @@ async function runCommentCadenceBatch({ limit } = {}) {
 
       // Soft wipe between identities so Change.org doesn't glue sessions
       try {
-        await wipeOrigin(origin || "https://www.change.org", { tabId: tab.id });
+        await wipeOrigin(origin || NORWALK_PETITION_ORIGIN, { tabId: tab.id });
         await chrome.tabs.update(tab.id, { url: COMMENT_CADENCE_DEFAULTS.petitionUrl });
         await waitForTabComplete(tab.id);
         await sleep(800);
@@ -1526,13 +1538,31 @@ function normalizeFormUrl(url) {
         u.pathname = m[1];
       }
       // Strip tracking / post-sign noise; keep recruiter only if already present in saved form
-      const keep = new Set(["recruiter", "recruited_by_id", "utm_source", "utm_campaign", "utm_medium", "share_id"]);
       [...u.searchParams.keys()].forEach((k) => {
         if (/thank|signed|share|donate|comment|auth|login|next/i.test(k)) {
           u.searchParams.delete(k);
         }
       });
       u.hash = "";
+    }
+    // iPetitions: keep /p/<slug> or /petition/<slug>; drop /sign and share UTMs
+    if (/(^|\.)ipetitions\.com$/i.test(u.hostname)) {
+      const m = u.pathname.match(/^(\/(?:p|petition)\/[^/]+)/i);
+      if (m) {
+        u.pathname = m[1].replace(/\/?$/, "/");
+      }
+      [...u.searchParams.keys()].forEach((k) => {
+        if (/utm_|share_|thank|signed|auth|login|next|fbclid|gclid/i.test(k)) {
+          u.searchParams.delete(k);
+        }
+      });
+      u.hash = "";
+    }
+    // ipt.io short links: keep path code only
+    if (/(^|\.)ipt\.io$/i.test(u.hostname)) {
+      u.search = "";
+      u.hash = "";
+      if (!u.pathname.endsWith("/")) u.pathname += "/";
     }
     return u.toString();
   } catch {
@@ -1873,8 +1903,13 @@ async function findPetitionTab() {
       return { tab: hit, origin: originFromUrl(hit.url), host: hostFromUrl(hit.url) };
     }
   }
-  const petitions = await chrome.tabs.query({ url: ["*://www.change.org/p/*", "*://change.org/p/*"] });
-  const live = petitions.find((t) => t.url && !/\/psf\/|\/promote|\/actions|\/dashboard/i.test(t.url));
+  const petitions = await chrome.tabs.query({ url: NORWALK_PETITION_TAB_URLS });
+  const live = petitions.find(
+    (t) =>
+      t.url &&
+      NORWALK_PETITION_URL_RE.test(t.url) &&
+      !/\/psf\/|\/promote|\/actions|\/dashboard|\/sign\/?$/i.test(t.url)
+  );
   if (live) {
     return { tab: live, origin: originFromUrl(live.url), host: hostFromUrl(live.url) };
   }
@@ -2645,7 +2680,7 @@ async function ensureNoHoldChallenge(tabId, host) {
     const escaped = await escapeHoldWithWipe(
       tabId,
       settings.formUrl || NORWALK_PETITION_HOME,
-      host ? `https://${host}` : "https://www.change.org",
+      host ? `https://${host}` : NORWALK_PETITION_ORIGIN,
       "hold-watch-wipe"
     );
     return {
@@ -3323,7 +3358,7 @@ async function waitHoldClearThenReady(
     const escaped = await escapeHoldWithWipe(
       tabId,
       formUrl,
-      origin || (host ? `https://${host}` : "https://www.change.org"),
+      origin || (host ? `https://${host}` : NORWALK_PETITION_ORIGIN),
       "hold-uncleared-wipe"
     );
     await noteHoldWiped();
@@ -3386,10 +3421,10 @@ async function recoverPageIfNeeded(tabId, formUrl) {
     try {
       const tab = await chrome.tabs.get(tabId);
       formUrl = normalizeFormUrl(tab?.url) || NORWALK_PETITION_HOME;
-      origin = originFromUrl(tab?.url) || "https://www.change.org";
+      origin = originFromUrl(tab?.url) || NORWALK_PETITION_ORIGIN;
     } catch {
       formUrl = NORWALK_PETITION_HOME;
-      origin = "https://www.change.org";
+      origin = NORWALK_PETITION_ORIGIN;
     }
     const cleared = await waitHoldClearThenReady(tabId, host, {
       maxRounds: HOLD_CLEAR_ROUNDS_BEFORE_WIPE,
@@ -4192,7 +4227,7 @@ async function fillSubmitResetTab(
 
     await recoverPageIfNeeded(tab.id, formUrl);
 
-    // Pre-cycle cookie wipe every time on change.org (skip if hold-wipe just ran).
+    // Pre-cycle cookie wipe on petition hosts (skip if hold-wipe just ran).
     // Use post-wipe pause window (not the 4s debounce) so we don't double-wipe
     // right after escaping hold — that re-summons PX and freezes runCount.
     let prepWipe = null;
@@ -4200,7 +4235,7 @@ async function fillSubmitResetTab(
     if (
       !recentlyHoldWiped &&
       !isExcluded(host, exclude) &&
-      /change\.org/i.test(String(host || origin || ""))
+      /(change\.org|ipetitions\.com)/i.test(String(host || origin || ""))
     ) {
       try {
         prepWipe = await prepChangeOrgCycle(tab.id, origin, formUrl || NORWALK_PETITION_HOME);
@@ -4991,7 +5026,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           waitHoldClearThenReady(tabId, host, {
             maxRounds: HOLD_CLEAR_ROUNDS_BEFORE_WIPE,
             formUrl: NORWALK_PETITION_HOME,
-            origin: host ? `https://${host}` : "https://www.change.org",
+            origin: host ? `https://${host}` : NORWALK_PETITION_ORIGIN,
             wipeIfStuck: true
           }).catch(() => {});
         }
