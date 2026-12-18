@@ -30,8 +30,10 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -64,6 +66,10 @@ POLL_SEC = max(5, int(os.getenv("OIS_CONFIRM_POLL_SEC", "10")))
 BATCH_SIZE = max(1, int(os.getenv("OIS_CONFIRM_BATCH", "2")))
 PACE_SEC = max(0.5, float(os.getenv("OIS_CONFIRM_PACE_SEC", "2.5")))
 CDP_PORT = int(os.getenv("OIS_CONFIRM_CDP_PORT", "9229"))
+FEED_PORT = int(os.getenv("OIS_CONFIRM_FEED_PORT", "8771"))
+BLOCKED_DOMAINS = ("mfcgc.org", "shakespeareonthesound.org")
+KICK = threading.Event()
+LAST_STATUS: dict[str, Any] = {"status": "starting"}
 HOME = Path.home()
 STATE_PATH = Path(
     os.getenv(
@@ -330,12 +336,23 @@ def get_confirm_cdp(url: str, port: int = CDP_PORT) -> dict[str, Any]:
                 time.sleep(0.45)
                 ev = ws.call(
                     "Runtime.evaluate",
-                    {"expression": "location.href", "returnByValue": True},
+                    {
+                        "expression": "JSON.stringify({href:location.href,title:document.title})",
+                        "returnByValue": True,
+                    },
                     sessionId=sid,
                 )
-                href = (
-                    ((ev.get("result") or {}).get("result") or {}).get("value") or ""
-                )
+                raw = ((ev.get("result") or {}).get("result") or {}).get("value") or "{}"
+                try:
+                    page = json.loads(raw)
+                except Exception:
+                    page = {"href": raw, "title": ""}
+                href = page.get("href") or ""
+                title = page.get("title") or ""
+                if re.search(r"counted|verified", title, re.I):
+                    hops.append(href or title)
+                    final = href or final
+                    break
                 if href and href != final:
                     hops.append(href)
                     final = href
@@ -408,7 +425,9 @@ def get_confirm_urllib(url: str) -> dict[str, Any]:
 
 
 def get_confirm(url: str) -> dict[str, Any]:
-    """Prefer urllib; on Cloudflare 403 / network fail, retry via Chrome CDP."""
+    """iPetitions only counts in Fresh Session Chrome. Change.org can use HTTP first."""
+    if "ipetitions.com" in url.lower():
+        return get_confirm_cdp(url)
     result = get_confirm_urllib(url)
     err = str(result.get("error") or "")
     need_cdp = err.startswith("http_403") or result.get("redirect_class") == "network_error"
@@ -462,12 +481,33 @@ def extract_confirm_url(detail: dict[str, Any]) -> str | None:
     return m.group(0) if m else None
 
 
+def message_blocked(it: dict[str, Any]) -> bool:
+    blob = json.dumps(
+        [it.get("to"), it.get("cc"), it.get("bcc"), it.get("from")],
+        default=str,
+    ).lower()
+    return any(domain in blob for domain in BLOCKED_DOMAINS)
+
+
 def process_one(key: str, it: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
     eid = it["id"]
     addr = it.get("to")
     if isinstance(addr, list):
         addr = addr[0] if addr else ""
     created = it.get("created_at")
+    if message_blocked(it):
+        row = {
+            "ts": now_et(),
+            "email_id": eid,
+            "subject": it.get("subject"),
+            "status": "skipped",
+            "error": "blocked_domain",
+        }
+        st.setdefault("clicked_ids", [])
+        if eid not in st["clicked_ids"]:
+            st["clicked_ids"].append(eid)
+        log_row(row)
+        return row
     detail = resend_get(key, f"/emails/receiving/{eid}")
     url = extract_confirm_url(detail)
     if not url:
@@ -540,6 +580,36 @@ def process_one(key: str, it: dict[str, Any], st: dict[str, Any]) -> dict[str, A
     return row
 
 
+class _FeedHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path == "/confirm":
+            KICK.set()
+            body = {"ok": True, "kicked": True, "last": LAST_STATUS}
+        elif path == "/health":
+            body = {"ok": True, "last": LAST_STATUS}
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+
+def serve_feed() -> None:
+    try:
+        ThreadingHTTPServer(("127.0.0.1", FEED_PORT), _FeedHandler).serve_forever()
+    except Exception as exc:
+        print(f"{now_et()} feed-error {exc}", flush=True)
+
+
 def main() -> int:
     key = load_api_key()
     st = load_state()
@@ -566,10 +636,12 @@ def main() -> int:
             "cdp_port": CDP_PORT,
             "python": sys.executable,
             "clicked": len(clicked),
+            "feed_port": FEED_PORT,
             "sms": False,
             "forward": False,
         }
     )
+    threading.Thread(target=serve_feed, name="confirm-feed", daemon=True).start()
     print(
         f"{now_et()} confirm-watch start poll={POLL_SEC}s batch={BATCH_SIZE} "
         f"pace={PACE_SEC}s python={sys.executable} clicked={len(clicked)}",
@@ -595,12 +667,22 @@ def main() -> int:
                 )
                 if not row.get("retryable"):
                     clicked.add(it["id"])
+                LAST_STATUS.clear()
+                LAST_STATUS.update(
+                    {
+                        "status": row.get("status"),
+                        "via": row.get("via"),
+                        "redirect_class": row.get("redirect_class"),
+                        "ts": row.get("ts"),
+                    }
+                )
                 # Pace verifies — ipetitions.com / CF rate-limits bursts
                 time.sleep(PACE_SEC)
         except Exception as exc:
             log_row({"ts": now_et(), "event": "loop_error", "error": str(exc)})
             print(f"{now_et()} ERROR {exc}", flush=True)
-        time.sleep(POLL_SEC)
+        KICK.wait(POLL_SEC)
+        KICK.clear()
 
 
 if __name__ == "__main__":

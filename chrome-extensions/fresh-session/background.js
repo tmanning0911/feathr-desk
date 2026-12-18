@@ -4,16 +4,16 @@ const ALARM_NAME = "freshSessionEvery1m";
 const HOLD_WATCH_ALARM = "freshSessionHoldWatch";
 const COMMENT_CADENCE_ALARM = "freshSessionCommentCadence";
 /**
- * iPetitions target rate: ~3/min (no Change.org PX hold on this host).
+ * Back-to-back fills. Next tick starts as soon as this one finishes.
  * CDP off. Soft wipe only on *confirmed* Press & Hold. No quit strand.
  */
-const RUNS_PER_MINUTE = 3;
-/** Pause between back-to-back cycles. */
-const GAP_BETWEEN_RUNS_MS = 2500;
-/** Re-arm soon so we keep ~3/min even if an alarm is late. */
-const TICK_REARM_MS = 18000;
-/** Prep wipe interval — lighter on iPetitions than Change.org. */
-const PREP_WIPE_MIN_INTERVAL_MS = 60000;
+const RUNS_PER_MINUTE = 2;
+/** Short settle so the next fill starts as soon as the page is ready. */
+const GAP_BETWEEN_RUNS_MS = 1200;
+/** Re-arm as soon as the tick finishes. */
+const TICK_REARM_MS = 1200;
+/** Prep wipe rarely — cookie churn heats hold rate. */
+const PREP_WIPE_MIN_INTERVAL_MS = 180000;
 let lastPrepWipeAt = 0;
 /** After a real hold wipe, sit cold before the next fill (prevention, not thrash). */
 const HOLD_POST_WIPE_PAUSE_MS = 120000;
@@ -61,7 +61,9 @@ const USE_CDP_HOLD = false;
  */
 const USE_CDP_CLICKS = false;
 /** How long to wait for the "Verify your address" modal to appear. */
-const VERIFY_APPEAR_MS = 7000;
+const VERIFY_APPEAR_MS = 4500;
+// This petition has no address-verify step. Leave the wait off.
+const ADDRESS_VERIFY_PAUSED = true;
 const VERIFY_POLL_MS = 350;
 /** Extra wait when we hit 502 / Bad Gateway / Cloudflare. */
 const GATEWAY_BACKOFF_MS = [8000, 15000, 30000];
@@ -4097,6 +4099,9 @@ async function runVerifyAddress(tabId, identity, attempts = 4) {
  * Does not navigate/wipe — caller must finish this before home refresh.
  */
 async function completeAddressVerification(tabId, identity) {
+  if (ADDRESS_VERIFY_PAUSED) {
+    return { ok: true, skipped: true, reason: "address-verify-paused" };
+  }
   // Modal often mounts a beat after fill / first submit click
   const appeared = await waitForVerifyAddressModal(tabId, VERIFY_APPEAR_MS);
   if (!appeared.ok) {
@@ -4283,9 +4288,9 @@ async function fillSubmitResetTab(
       }
     }
 
-    // 1b) Address verify modal (Places) — only if it appeared; do NOT wipe until done
-    let verifyResult = { ok: true, skipped: true, reason: "not-checked-yet" };
-    if (await pageHasVerifyAddress(tab.id)) {
+    // 1b) Address verify is paused on this petition (no verify-your-address step).
+    let verifyResult = { ok: true, skipped: true, reason: "address-verify-paused" };
+    if (!ADDRESS_VERIFY_PAUSED && (await pageHasVerifyAddress(tab.id))) {
       verifyResult = await completeAddressVerification(tab.id, identity);
       if (verifyResult && verifyResult.ok === false && !verifyResult.skipped) {
         await chrome.storage.session.set({
@@ -4305,7 +4310,7 @@ async function fillSubmitResetTab(
         };
       }
       await sleep(300);
-    } else {
+    } else if (!ADDRESS_VERIFY_PAUSED) {
       // Short wait in case verify mounts after Continue
       await sleep(700);
       if (await pageHasVerifyAddress(tab.id)) {
@@ -4369,7 +4374,7 @@ async function fillSubmitResetTab(
     let submitResult = await trustedClickSubmit(tab.id);
     await sleep(700);
     // Modal can appear after first submit click — finish verify before anything else
-    if (await pageHasVerifyAddress(tab.id)) {
+    if (!ADDRESS_VERIFY_PAUSED && (await pageHasVerifyAddress(tab.id))) {
       const verifyAfter = await completeAddressVerification(tab.id, identity);
       if (verifyAfter && !verifyAfter.skipped) {
         verifyResult = verifyAfter;
@@ -4619,6 +4624,17 @@ async function syncAutoRun(settings) {
   }
 }
 
+// Each fill kicks the LaunchAgent confirmer. That job opens the link in Chrome.
+async function confirmVerificationEmails() {
+  try {
+    const res = await fetch("http://127.0.0.1:8771/confirm?n=2", { cache: "no-store" });
+    if (!res.ok) return { opened: 0 };
+    return await res.json();
+  } catch {
+    return { opened: 0 };
+  }
+}
+
 async function runScheduledTick() {
   if (tickRunning) {
     if (tickStartedAt && Date.now() - tickStartedAt > TICK_STALE_MS) {
@@ -4795,6 +4811,11 @@ async function runScheduledTick() {
         await noteCycleCompleted(!!result?.ok);
       } catch {
         /* ignore */
+      }
+      try {
+        await confirmVerificationEmails();
+      } catch {
+        /* confirm feed down — keep signing */
       }
 
       if (result?.ok) {
