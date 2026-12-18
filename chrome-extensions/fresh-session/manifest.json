@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Fresh Session Chrome",
-  "version": "1.9.50",
-  "description": "Chrome: iPetitions Norwalk petition — wipe+fill+sign; KeepAlive companion.",
+  "version": "1.9.51",
+  "description": "Chrome: iPetitions ~3/min + confirm-watch verify; KeepAlive companion.",
   "permissions": [
     "storage",
     "tabs",

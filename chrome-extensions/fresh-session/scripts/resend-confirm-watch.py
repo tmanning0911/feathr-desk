@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""OIS Change.org confirm-only watcher.
+"""OIS petition confirm watcher (Change.org + iPetitions).
 
-Polls Resend receiving for holyrosary "confirm your email" messages and
-immediately GETs each signatures/confirm?token=… link.
+Polls Resend receiving for holyrosary confirm messages and immediately
+GETs each confirm/verify link:
+
+- Change.org: …/signatures/confirm?token=…
+- iPetitions: …/signatures/verify/<uuid>/
 
 - No Dialpad / SMS
 - No Gmail forward
@@ -10,21 +13,30 @@ immediately GETs each signatures/confirm?token=… link.
 
 Env:
   RESEND_API_KEY           optional (else holy-rosary-fights-back/.env)
-  OIS_CONFIRM_POLL_SEC     default 20
+  OIS_CONFIRM_POLL_SEC     default 10
   OIS_CONFIRM_STATE        default ~/Library/Application Support/ois-resend-confirm/state.json
   OIS_CONFIRM_LOG          default /tmp/resend-confirm-watch.log
+  OIS_CONFIRM_CDP_PORT     default 9229 (Chrome CDP fallback for Cloudflare 403)
+  OIS_CONFIRM_BATCH        default 2
+  OIS_CONFIRM_PACE_SEC     default 2.5
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
+import sys
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
@@ -37,14 +49,21 @@ UA_GET = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-CONFIRM_SUBJ = re.compile(r"confirm your email|signature will be removed", re.I)
+CONFIRM_SUBJ = re.compile(
+    r"confirm your (?:email|signature)|signature will be removed|thanks for signing",
+    re.I,
+)
 CONFIRM_URL = re.compile(
-    r"https://www\.change\.org/[^\s\"'<>]+/signatures/confirm\?token=[a-f0-9-]+",
+    r"https://www\.change\.org/[^\s\"'<>]+/signatures/confirm\?token=[a-f0-9-]+"
+    r"|https://(?:www\.)?ipetitions\.com/signatures/verify/[a-f0-9-]+/?",
     re.I,
 )
 CLICK_URL = re.compile(r"https://click\.e\.change\.org/[^\s\"'<>]+", re.I)
 
-POLL_SEC = max(5, int(os.getenv("OIS_CONFIRM_POLL_SEC", "20")))
+POLL_SEC = max(5, int(os.getenv("OIS_CONFIRM_POLL_SEC", "10")))
+BATCH_SIZE = max(1, int(os.getenv("OIS_CONFIRM_BATCH", "2")))
+PACE_SEC = max(0.5, float(os.getenv("OIS_CONFIRM_PACE_SEC", "2.5")))
+CDP_PORT = int(os.getenv("OIS_CONFIRM_CDP_PORT", "9229"))
 HOME = Path.home()
 STATE_PATH = Path(
     os.getenv(
@@ -132,52 +151,30 @@ class CaptureRedirect(HTTPRedirectHandler):
 
 
 def classify_confirm(final: str | None, hops: list[str] | None = None) -> str:
-    """Return promote_or_share | failed_token | petition_home | hold | other."""
-    blob = " ".join([*(hops or []), final or ""]).lower()
+    """Return promote_or_share | verified | failed_token | petition_home | hold | other."""
+    hops_l = [str(h).lower() for h in (hops or [])]
+    blob = " ".join([*hops_l, (final or "").lower()])
     if "failed_token" in blob or "sign_confirm_error=failed_token" in blob:
         return "failed_token"
+    # iPetitions success: …/verified/ then petition home
+    if any("/verified/" in h for h in hops_l) or "/signatures/verify/" in blob and "/verified/" in blob:
+        return "verified"
     if "promote_or_share" in blob or "/psf/" in blob:
         return "promote_or_share"
     if "press" in blob and "hold" in blob:
         return "hold"
-    if "change.org/p/" in blob and "confirm" not in blob:
+    if ("change.org/p/" in blob or "ipetitions.com/p/" in blob) and "confirm" not in blob and "verify" not in blob:
         return "petition_home"
     return "other"
 
 
-def get_confirm(url: str) -> dict[str, Any]:
-    cap = CaptureRedirect()
-    opener = build_opener(cap)
-    req = Request(
-        url,
-        headers={
-            "User-Agent": UA_GET,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-    )
-    try:
-        with opener.open(req, timeout=45) as resp:
-            final = cap.final or resp.geturl()
-            code = resp.getcode()
-    except HTTPError as e:
-        final = cap.final or getattr(e, "url", url)
-        code = e.code
-    except URLError as e:
-        return {
-            "http": None,
-            "final_url": url,
-            "error": str(e),
-            "status": "failed",
-            "redirect_class": "network_error",
-            "hops": [],
-        }
-
-    rclass = classify_confirm(final, cap.hops)
+def _result_from_redirect(
+    final: str | None, hops: list[str], code: int | None, via: str
+) -> dict[str, Any]:
+    rclass = classify_confirm(final, hops)
     err = None
-    # Real success = share/thanks redirect. Petition-home-only was a false positive
-    # under the old bot UA (302 home without promote, no failed_token).
-    if rclass == "promote_or_share":
+    # Change.org success = promote_or_share. iPetitions success = /verified/ hop.
+    if rclass in ("promote_or_share", "verified"):
         status = "confirmed_fresh"
     elif rclass == "failed_token":
         err = "failed_token"
@@ -197,8 +194,237 @@ def get_confirm(url: str) -> dict[str, Any]:
         "error": err,
         "status": status,
         "redirect_class": rclass,
-        "hops": list(cap.hops),
+        "hops": list(hops),
+        "via": via,
     }
+
+
+class _CdpWs:
+    """Minimal CDP websocket client (no external deps)."""
+
+    def __init__(self, url: str, timeout: float = 30.0) -> None:
+        u = urlparse(url)
+        host = u.hostname or "127.0.0.1"
+        port = u.port or 80
+        path = u.path or "/"
+        if u.query:
+            path += "?" + u.query
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "\r\n"
+        ).encode("ascii")
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        self.sock.sendall(req)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("CDP WS handshake closed")
+            buf += chunk
+        self._id = 0
+
+    def send_text(self, text: str) -> None:
+        data = text.encode("utf-8")
+        header = bytearray([0x81])
+        n = len(data)
+        mask = os.urandom(4)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", n))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", n))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(header + masked)
+
+    def recv_text(self) -> str:
+        def read_exact(n: int) -> bytes:
+            out = b""
+            while len(out) < n:
+                chunk = self.sock.recv(n - len(out))
+                if not chunk:
+                    raise RuntimeError("CDP WS closed")
+                out += chunk
+            return out
+
+        b0, b1 = read_exact(2)
+        op = b0 & 0x0F
+        masked = b1 & 0x80
+        ln = b1 & 0x7F
+        if ln == 126:
+            ln = struct.unpack("!H", read_exact(2))[0]
+        elif ln == 127:
+            ln = struct.unpack("!Q", read_exact(8))[0]
+        mask = read_exact(4) if masked else None
+        payload = bytearray(read_exact(ln))
+        if mask:
+            for i in range(len(payload)):
+                payload[i] ^= mask[i % 4]
+        if op == 0x8:
+            raise RuntimeError("CDP WS close")
+        if op != 0x1:
+            return self.recv_text()
+        return payload.decode("utf-8", "replace")
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        sessionId: str | None = None,
+    ) -> dict[str, Any]:
+        self._id += 1
+        msg: dict[str, Any] = {"id": self._id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        if sessionId:
+            msg["sessionId"] = sessionId
+        self.send_text(json.dumps(msg))
+        while True:
+            data = json.loads(self.recv_text())
+            if data.get("id") == self._id:
+                return data
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def get_confirm_cdp(url: str, port: int = CDP_PORT) -> dict[str, Any]:
+    """Navigate verify URL in FreshSession Chrome — bypasses Cloudflare bot blocks."""
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/json/version", timeout=5
+        ) as resp:
+            ver = json.loads(resp.read().decode())
+        browser_ws = ver.get("webSocketDebuggerUrl")
+        if not browser_ws:
+            raise RuntimeError("no browser websocket")
+        ws = _CdpWs(browser_ws, timeout=35.0)
+        try:
+            created = ws.call("Target.createTarget", {"url": url})
+            tid = (created.get("result") or {}).get("targetId")
+            if not tid:
+                raise RuntimeError(f"createTarget failed: {created}")
+            attached = ws.call(
+                "Target.attachToTarget", {"targetId": tid, "flatten": True}
+            )
+            sid = (attached.get("result") or {}).get("sessionId")
+            if not sid:
+                raise RuntimeError(f"attach failed: {attached}")
+            ws.call("Page.enable", sessionId=sid)
+            final = url
+            hops: list[str] = []
+            for _ in range(12):
+                time.sleep(0.45)
+                ev = ws.call(
+                    "Runtime.evaluate",
+                    {"expression": "location.href", "returnByValue": True},
+                    sessionId=sid,
+                )
+                href = (
+                    ((ev.get("result") or {}).get("result") or {}).get("value") or ""
+                )
+                if href and href != final:
+                    hops.append(href)
+                    final = href
+                low = (href or "").lower()
+                if "/verified/" in low or (
+                    "ipetitions.com/p/" in low and "/signatures/verify/" not in low
+                ):
+                    time.sleep(0.4)
+                    ev2 = ws.call(
+                        "Runtime.evaluate",
+                        {"expression": "location.href", "returnByValue": True},
+                        sessionId=sid,
+                    )
+                    href2 = (
+                        ((ev2.get("result") or {}).get("result") or {}).get("value")
+                        or href
+                    )
+                    if href2 and href2 != final:
+                        hops.append(href2)
+                        final = href2
+                    break
+            try:
+                ws.call("Target.closeTarget", {"targetId": tid})
+            except Exception:
+                pass
+            return _result_from_redirect(final, hops, 200, via="cdp")
+        finally:
+            ws.close()
+    except Exception as e:
+        return {
+            "http": None,
+            "final_url": url,
+            "error": f"cdp:{e}",
+            "status": "failed",
+            "redirect_class": "network_error",
+            "hops": [],
+            "via": "cdp",
+        }
+
+
+def get_confirm_urllib(url: str) -> dict[str, Any]:
+    cap = CaptureRedirect()
+    opener = build_opener(cap)
+    headers = {
+        "User-Agent": UA_GET,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if "ipetitions.com" in url.lower():
+        headers["Referer"] = "https://www.ipetitions.com/"
+    req = Request(url, headers=headers)
+    try:
+        with opener.open(req, timeout=45) as resp:
+            final = cap.final or resp.geturl()
+            code = resp.getcode()
+    except HTTPError as e:
+        final = cap.final or getattr(e, "url", url)
+        code = e.code
+    except URLError as e:
+        return {
+            "http": None,
+            "final_url": url,
+            "error": str(e),
+            "status": "failed",
+            "redirect_class": "network_error",
+            "hops": [],
+            "via": "urllib",
+        }
+    return _result_from_redirect(final, list(cap.hops), code, via="urllib")
+
+
+def get_confirm(url: str) -> dict[str, Any]:
+    """Prefer urllib; on Cloudflare 403 / network fail, retry via Chrome CDP."""
+    result = get_confirm_urllib(url)
+    err = str(result.get("error") or "")
+    need_cdp = err.startswith("http_403") or result.get("redirect_class") == "network_error"
+    if not need_cdp:
+        return result
+    cdp = get_confirm_cdp(url)
+    if cdp.get("status") == "confirmed_fresh":
+        return cdp
+    if cdp.get("redirect_class") != "network_error" and cdp.get("status") != "failed":
+        return cdp
+    if cdp.get("status") in ("already_used_or_invalid", "confirm_no_promote"):
+        return cdp
+    # Keep urllib 403 (retryable) but note CDP attempt
+    out = dict(result)
+    out["cdp_error"] = cdp.get("error")
+    return out
 
 
 def list_recent_confirms(key: str, pages: int = 3) -> list[dict[str, Any]]:
@@ -215,7 +441,13 @@ def list_recent_confirms(key: str, pages: int = 3) -> list[dict[str, Any]]:
             break
         for it in items:
             subj = it.get("subject") or ""
-            if CONFIRM_SUBJ.search(subj):
+            fr = str(it.get("from") or "")
+            # Skip iPetitions "Thanks for signing! Share…" nurture — not a verify link.
+            if re.search(r"thanks for signing.*share", subj, re.I):
+                continue
+            if CONFIRM_SUBJ.search(subj) or (
+                "ipetitions.com" in fr.lower() and re.search(r"confirm your signature", subj, re.I)
+            ):
                 out.append(it)
         after = items[-1]["id"]
     return out
@@ -279,10 +511,19 @@ def process_one(key: str, it: dict[str, Any], st: dict[str, Any]) -> dict[str, A
         "redirect_class": result.get("redirect_class"),
         "hops": result.get("hops") or [],
         "lag_s": lag_s,
+        "via": result.get("via"),
     }
+    if result.get("cdp_error"):
+        row["cdp_error"] = result.get("cdp_error")
+    # Cloudflare / network 403s are retryable — do not burn the email id.
+    retryable = str(result.get("error") or "").startswith("http_403") or result.get(
+        "redirect_class"
+    ) == "network_error"
     st.setdefault("clicked_ids", [])
-    if eid not in st["clicked_ids"]:
+    if not retryable and eid not in st["clicked_ids"]:
         st["clicked_ids"].append(eid)
+    if retryable:
+        row["retryable"] = True
     stats = st.setdefault(
         "stats", {"fresh": 0, "already": 0, "failed": 0, "no_promote": 0}
     )
@@ -320,13 +561,18 @@ def main() -> int:
             "ts": now_et(),
             "event": "watch_start",
             "poll_sec": POLL_SEC,
+            "batch": BATCH_SIZE,
+            "pace_sec": PACE_SEC,
+            "cdp_port": CDP_PORT,
+            "python": sys.executable,
             "clicked": len(clicked),
             "sms": False,
             "forward": False,
         }
     )
     print(
-        f"{now_et()} confirm-watch start poll={POLL_SEC}s clicked={len(clicked)}",
+        f"{now_et()} confirm-watch start poll={POLL_SEC}s batch={BATCH_SIZE} "
+        f"pace={PACE_SEC}s python={sys.executable} clicked={len(clicked)}",
         flush=True,
     )
 
@@ -336,16 +582,21 @@ def main() -> int:
             clicked = set(st.get("clicked_ids") or [])
             items = list_recent_confirms(key, pages=2)
             pending = [it for it in items if it["id"] not in clicked]
-            # Process newest first
+            # Process newest first — small batches avoid Cloudflare 403 stampede
             pending.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+            pending = pending[:BATCH_SIZE]
             for it in pending:
                 row = process_one(key, it, st)
                 save_state(st)
                 print(
-                    f"{now_et()} {row.get('status')} lag_s={row.get('lag_s')} {row.get('addr')}",
+                    f"{now_et()} {row.get('status')} lag_s={row.get('lag_s')} "
+                    f"{row.get('redirect_class')} via={row.get('via')} {row.get('addr')}",
                     flush=True,
                 )
-                clicked.add(it["id"])
+                if not row.get("retryable"):
+                    clicked.add(it["id"])
+                # Pace verifies — ipetitions.com / CF rate-limits bursts
+                time.sleep(PACE_SEC)
         except Exception as exc:
             log_row({"ts": now_et(), "event": "loop_error", "error": str(exc)})
             print(f"{now_et()} ERROR {exc}", flush=True)

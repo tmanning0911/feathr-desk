@@ -4,16 +4,16 @@ const ALARM_NAME = "freshSessionEvery1m";
 const HOLD_WATCH_ALARM = "freshSessionHoldWatch";
 const COMMENT_CADENCE_ALARM = "freshSessionCommentCadence";
 /**
- * Hold-minimizing stable rate (Ryan): ~1–1.5/min (still in 1–2 band).
+ * iPetitions target rate: ~3/min (no Change.org PX hold on this host).
  * CDP off. Soft wipe only on *confirmed* Press & Hold. No quit strand.
  */
-const RUNS_PER_MINUTE = 1;
-/** Pause between back-to-back cycles (Places / verify need a beat). */
-const GAP_BETWEEN_RUNS_MS = 8000;
-/** Re-arm — cooler cadence (~1.3/min) to keep HUMAN/PX from re-firing. */
-const TICK_REARM_MS = 45000;
-/** Prep wipe rarely — cookie churn heats hold rate. */
-const PREP_WIPE_MIN_INTERVAL_MS = 180000;
+const RUNS_PER_MINUTE = 3;
+/** Pause between back-to-back cycles. */
+const GAP_BETWEEN_RUNS_MS = 2500;
+/** Re-arm soon so we keep ~3/min even if an alarm is late. */
+const TICK_REARM_MS = 18000;
+/** Prep wipe interval — lighter on iPetitions than Change.org. */
+const PREP_WIPE_MIN_INTERVAL_MS = 60000;
 let lastPrepWipeAt = 0;
 /** After a real hold wipe, sit cold before the next fill (prevention, not thrash). */
 const HOLD_POST_WIPE_PAUSE_MS = 120000;
