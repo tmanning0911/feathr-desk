@@ -1,0 +1,43 @@
+---
+description: HARD — smallest necessary read only; no orientation sweeps
+alwaysApply: true
+---
+
+# Read only what is necessary
+
+HARD RULE. Non-negotiable in this repo.
+
+Every read must earn its place. No orientation sweeps. No “while I’m here” reads.
+
+## Before any read
+
+Name the one question that read must answer. Take the smallest read that can answer it. Stop when answered.
+
+## Order
+
+1. Use what is already in the conversation — do not re-read it
+2. Search for the symbol, string, or path
+3. Read a line range, not the whole file
+4. Widen only if that slice failed to answer the question
+
+## Hard limits
+
+- No whole-file / whole-directory / whole-log / whole-transcript reads when a slice works
+- No adjacent files, configs, or tests unless the current question depends on them
+- No repeat of the same path + range in the same turn
+- One question → one read; a second read needs a new unanswered question
+- Do not open a file “to get oriented” when search can locate the lines
+- Do not clone, pull, or browse unrelated repos to answer a local question
+
+## Example
+
+Question: where is `createInvoice` defined?
+
+```
+# Forbidden
+Read src/billing/invoices.ts (whole file)
+
+# Required
+Grep createInvoice
+Read src/billing/invoices.ts offset 120 limit 40
+```
